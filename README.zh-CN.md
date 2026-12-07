@@ -1,0 +1,165 @@
+# Hermes-Mem0
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+面向 **Hermes Agent** 的增强型 [Mem0](https://mem0.ai) 长期记忆插件（`plugin.yaml` 名称：`hermes-mem0`），基于上游 `hermes-plugin-mem0` v1.3.0 构建。
+
+> 作为独立插件（`hermes-mem0`）打包，避免被 `hermes update` 覆盖；配置加载按 `环境变量 < mem0.json < hermes-mem0.json` 分层，100% 向后兼容现有 `mem0.json`。
+
+---
+
+## 核心特性
+
+### P0：核心可靠性与信噪比
+- **重构 `sync_turn`**：
+  - **Embedder 感知截断**：对长上下文向量模型（`bge-m3`、`text-embedding-3-*`、`jina-embeddings-v3`、`qwen3-embedding` 等）默认放宽至 `3000` 字符，512-token 小模型回退 `450` 字符，支持通过 `sync_max_chars` 显式覆盖。
+  - **`agent_context` 写入隔离**：默认仅允许 `primary` 上下文自动写入（`sync_allowed_contexts: ["primary"]`），自动跳过 `cron`、`subagent`、`flush`。
+  - **低价值噪声过滤**：复用 Hermes `is_trivial_prompt`，扩展中英文短确认/寒暄、极短文本、纯代码块/日志粘贴过滤，并剥离 `<memory-context>` 防止回声污染。
+  - **同轮显式写入去重**：记录本轮已通过 `mem0_add` 显式写入的事实，回合结束自动同步前跳过高度重复内容。
+- **`prefetch` 分数阈值与 Token 预算控制**：
+  - 过滤低于 `prefetch_min_score`（默认 `0.35`）的弱相关记忆。
+  - 使用零依赖中英文混合 Token 估算器，将注入内容严格控制在 `prefetch_max_tokens`（默认 `1800`）内。
+  - 动态感知 `on_turn_start` 传入的 `remaining_tokens`（低于 `4000` 减半预算，低于 `1500` 跳过本轮召回）。
+- **压缩前记忆 Checkpoint（`on_pre_compress`，v2 协议）**：
+  - 实现 Hermes `PRE_COMPRESS_CHECKPOINT_API_VERSION = 2`（独立于 `sync_enabled`，即使关闭每轮同步，长会话压缩时仍可自动沉淀重要决策与偏好）。
+  - `require_checkpoint=True` 时同步 fail-closed；常规压缩（`False`）走后台线程非阻塞执行。
+
+### P1：可观测性与长期治理
+- **确定性命中指示（`recall_status()`）**：每轮准确上报 `RecallStatus(provider_label="Mem0", count=n)`，未命中立即清零，绝不残留上一轮计数。
+- **只读诊断工具**：
+  - `mem0_status`：查看运行模式、后端连通性、Qdrant 集合条数、断路器状态、当前工作区、混合检索状态与最近召回/同步记录；断路器打开或后端不可用时仍可返回可读诊断，且严格脱敏不泄露密钥。
+  - `mem0_list`：按 `limit` / `offset` 分页浏览当前 `user_id` 下的存量记忆。
+- **`mem0_add` 写入前相似检测**：
+  - 默认原样写入前执行轻量 `search(top_k=3)`（阈值 `add_dedup_threshold: 0.92`），命中高度近似条目时跳过写入并返回已有 `similar_memories` 引导模型使用 `mem0_update`；同时支持可选 `infer` 与 `force` 参数。
+- **轻量离线记忆治理（`_maintain.py`）**：
+  - 三阶段流水线：Unicode NFC 规范化精确去重 → 余弦向量聚类 + 轻量 LLM 输出 `keep / merge / delete` 建议 → 默认 `--dry-run` 输出 Markdown 审阅报告，`--apply` 执行前强制生成 `0600` 权限可回滚 JSON 快照。
+
+### P2：进阶召回质量
+- **轻度工作区作用域加权（`agent_workspace`）**：写入时自动附加规范化的 `metadata.workspace`（Git 仓库根名或目录名）；召回保持全局个人记忆可见，仅在原始分数通过阈值后对匹配当前工作区的条目施加轻度加权（`workspace_boost: 1.1`）。
+- **零依赖 Dense + BM25 混合检索（`hybrid_search: true`）**：在 OSS 模式下将向量检索与 Okapi BM25+ 词法评分融合（支持命令行参数、错误码、项目代号及中文单字/双字切分），无需重建 Qdrant 索引即可立即提升精确关键词召回。
+
+---
+
+## 安装与配置
+
+### 1. 安装并启用插件
+
+```bash
+git clone https://github.com/light-cheng/Hermes-Mem0.git ~/.hermes/plugins/hermes-mem0
+hermes plugins enable hermes-mem0
+```
+
+### 2. 配置 `$HERMES_HOME/hermes-mem0.json`
+
+配置优先级：**环境变量 < `$HERMES_HOME/mem0.json` < `$HERMES_HOME/hermes-mem0.json`**。
+
+OSS 模式示例（Qdrant）：
+
+```json
+{
+  "mode": "oss",
+  "agent_id": "hermes",
+  "user_id": "your-user-id",
+  "sync_enabled": false,
+  "sync_max_chars": 3000,
+  "sync_allowed_contexts": ["primary"],
+  "sync_filter_enabled": true,
+  "sync_dedup_threshold": 0.85,
+  "prefetch_top_k": 10,
+  "prefetch_min_score": 0.35,
+  "prefetch_max_tokens": 1800,
+  "prefetch_low_context_tokens": 4000,
+  "prefetch_skip_tokens": 1500,
+  "pre_compress_enabled": true,
+  "pre_compress_max_messages": 40,
+  "pre_compress_max_chars": 12000,
+  "add_dedup_threshold": 0.92,
+  "workspace_boost": 1.1,
+  "hybrid_search": true,
+  "oss": {
+    "llm": {
+      "provider": "openai",
+      "config": {
+        "model": "gpt-5-mini",
+        "openai_base_url": "https://api.openai.com/v1",
+        "api_key": "YOUR_LLM_API_KEY"
+      }
+    },
+    "embedder": {
+      "provider": "openai",
+      "config": {
+        "model": "bge-m3",
+        "openai_base_url": "http://127.0.0.1:8000/v1",
+        "api_key": "YOUR_EMBEDDER_API_KEY"
+      }
+    },
+    "vector_store": {
+      "provider": "qdrant",
+      "config": {
+        "collection_name": "mem0",
+        "embedding_model_dims": 1024,
+        "url": "http://127.0.0.1:6333"
+      }
+    }
+  }
+}
+```
+
+### 3. 在 `~/.hermes/config.yaml` 中激活
+
+```yaml
+memory:
+  provider: hermes-mem0
+```
+
+### 4. 验证安装
+
+```bash
+hermes plugins validate ~/.hermes/plugins/hermes-mem0
+hermes plugins doctor hermes-mem0
+hermes memory status
+```
+
+---
+
+## 提供的工具
+
+| 工具名 | 说明 |
+| :--- | :--- |
+| `mem0_search` | 语义 / 混合检索，支持 `top_k` 与 `rerank` |
+| `mem0_add` | 原样写入长期事实（内置写入前查重，支持可选 `infer` / `force`） |
+| `mem0_update` | 按 ID 原地更新记忆（校验归属） |
+| `mem0_delete` | 按 ID 删除过时记忆（校验归属） |
+| `mem0_list` | 只读分页浏览记忆（`limit` / `offset`） |
+| `mem0_status` | 只读健康检查、集合条数、断路器状态与召回/同步诊断 |
+
+---
+
+## 离线巡检与治理命令
+
+```bash
+# 默认 dry-run 预览（零写入）
+PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
+  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --dry-run
+
+# 确认后执行（变更前自动在 $HERMES_HOME/backups/ 生成 0600 回滚快照）
+PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
+  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --apply
+```
+
+---
+
+## 开发与测试
+
+```bash
+PYTHONPATH=~/.hermes/hermes-agent:.. \
+  ~/.hermes/hermes-agent/venv/bin/python -m pytest -v
+```
+
+- **技术规格**：[docs/spec.md](docs/spec.md)
+- **优化评审**：[docs/optimization-review.md](docs/optimization-review.md)
+- **对照参考**：[DSH-Mem0](https://github.com/light-cheng/DSH-Mem0)
+
+## 开源协议
+
+Apache-2.0 AND MIT 双重许可（详见 [LICENSE](LICENSE)）。
