@@ -1,0 +1,165 @@
+# Hermes-Mem0
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+An enhanced [Mem0](https://mem0.ai) long-term memory provider plugin for **Hermes Agent** (`plugin.yaml` name: `hermes-mem0`), built on top of the upstream `hermes-plugin-mem0` v1.3.0 baseline.
+
+> Packaged as an independent plugin (`hermes-mem0`) so `hermes update` never overwrites your enhancements, while remaining 100% backward-compatible with existing `$HERMES_HOME/mem0.json` configurations.
+
+---
+
+## Highlights
+
+### Core Reliability & Signal-to-Noise (P0)
+- **Smarter `sync_turn`**:
+  - **Embedder-aware truncation**: Automatically defaults to `3000` chars for long-context embedders (`bge-m3`, `text-embedding-3-*`, `jina-embeddings-v3`, `qwen3-embedding`, etc.) and `450` chars for 512-token models, overridable via `sync_max_chars`.
+  - **`agent_context` isolation**: Automatically skips background turn writes for `cron`, `subagent`, and `flush` contexts (`sync_allowed_contexts: ["primary"]`).
+  - **Capture noise filtering**: Reuses Hermes `is_trivial_prompt` and filters bilingual short acknowledgements, ultra-short inputs, pure fenced-code/log pastes, and `<memory-context>` echoes.
+  - **Same-turn explicit dedup**: Tracks explicit `mem0_add` writes in the current turn and skips duplicate automatic extraction at turn end.
+- **Score-thresholded & Budget-aware `prefetch`**:
+  - Filters weak matches below `prefetch_min_score` (default `0.35`).
+  - Caps injected context to `prefetch_max_tokens` (default `1800`) using a zero-dependency CJK+Latin token estimator.
+  - Adapts dynamically to `remaining_tokens` from `on_turn_start` (halves budget below `4000`, skips recall below `1500`).
+- **Pre-compression Memory Checkpoint (`on_pre_compress`, v2)**:
+  - Implements Hermes `PRE_COMPRESS_CHECKPOINT_API_VERSION = 2` (independent of `sync_enabled`).
+  - Synchronous fail-closed when `require_checkpoint=True`; non-blocking background thread when `require_checkpoint=False`.
+
+### Observability & Long-term Governance (P1)
+- **Deterministic Recall Indicator (`recall_status()`)**: Reports `RecallStatus(provider_label="Mem0", count=n)` for the current turn only (never stale across turns).
+- **Read-only Diagnostic Tools**:
+  - `mem0_status`: Inspect mode, backend connectivity, Qdrant collection count, circuit breaker state, workspace, hybrid mode, and last recall/sync status—works even when the breaker is open and strictly redacts all secrets.
+  - `mem0_list`: Paginated browsing (`limit`, `offset`) of stored memories for the active `user_id`.
+- **Pre-write Similarity Check for `mem0_add`**:
+  - Runs a lightweight `search(top_k=3)` before verbatim writes (`add_dedup_threshold: 0.92`); returns existing `similar_memories` to guide `mem0_update` instead of duplicating. Supports optional `infer` and `force` parameters.
+- **Lightweight Offline Maintenance (`_maintain.py`)**:
+  - 3-stage pipeline: Unicode NFC exact deduplication → cosine vector clustering + LLM `keep / merge / delete` recommendations → `--dry-run` Markdown preview by default, with mandatory `0600` rollback JSON snapshot before `--apply`.
+
+### Advanced Retrieval (P2)
+- **Light Workspace Weighting (`agent_workspace`)**: Tags writes with normalized `metadata.workspace` (git repo root name or directory basename) and lightly boosts matching workspace memories (`workspace_boost: 1.1`) *after* raw-score threshold filtering, preserving global personal memory continuity.
+- **Zero-dependency Dense + BM25 Hybrid Search (`hybrid_search: true`)**: Fuses dense vector recall with Okapi BM25+ lexical scoring (supporting CLI flags, error codes, identifiers, and CJK unigrams/bigrams) in OSS mode—works immediately on existing Qdrant collections without re-indexing.
+
+---
+
+## Installation
+
+### 1. Copy plugin into Hermes plugins directory
+
+```bash
+git clone https://github.com/light-cheng/Hermes-Mem0.git ~/.hermes/plugins/hermes-mem0
+hermes plugins enable hermes-mem0
+```
+
+### 2. Configure `$HERMES_HOME/hermes-mem0.json`
+
+Configuration layers as: **environment variables < `$HERMES_HOME/mem0.json` < `$HERMES_HOME/hermes-mem0.json`**.
+
+Example `$HERMES_HOME/hermes-mem0.json` (OSS mode with Qdrant):
+
+```json
+{
+  "mode": "oss",
+  "agent_id": "hermes",
+  "user_id": "your-user-id",
+  "sync_enabled": false,
+  "sync_max_chars": 3000,
+  "sync_allowed_contexts": ["primary"],
+  "sync_filter_enabled": true,
+  "sync_dedup_threshold": 0.85,
+  "prefetch_top_k": 10,
+  "prefetch_min_score": 0.35,
+  "prefetch_max_tokens": 1800,
+  "prefetch_low_context_tokens": 4000,
+  "prefetch_skip_tokens": 1500,
+  "pre_compress_enabled": true,
+  "pre_compress_max_messages": 40,
+  "pre_compress_max_chars": 12000,
+  "add_dedup_threshold": 0.92,
+  "workspace_boost": 1.1,
+  "hybrid_search": true,
+  "oss": {
+    "llm": {
+      "provider": "openai",
+      "config": {
+        "model": "gpt-5-mini",
+        "openai_base_url": "https://api.openai.com/v1",
+        "api_key": "YOUR_LLM_API_KEY"
+      }
+    },
+    "embedder": {
+      "provider": "openai",
+      "config": {
+        "model": "bge-m3",
+        "openai_base_url": "http://127.0.0.1:8000/v1",
+        "api_key": "YOUR_EMBEDDER_API_KEY"
+      }
+    },
+    "vector_store": {
+      "provider": "qdrant",
+      "config": {
+        "collection_name": "mem0",
+        "embedding_model_dims": 1024,
+        "url": "http://127.0.0.1:6333"
+      }
+    }
+  }
+}
+```
+
+### 3. Activate in `~/.hermes/config.yaml`
+
+```yaml
+memory:
+  provider: hermes-mem0
+```
+
+### 4. Verify
+
+```bash
+hermes plugins validate ~/.hermes/plugins/hermes-mem0
+hermes plugins doctor hermes-mem0
+hermes memory status
+```
+
+---
+
+## Tools Provided
+
+| Tool | Description |
+| :--- | :--- |
+| `mem0_search` | Semantic / hybrid search with optional `top_k` and `rerank` |
+| `mem0_add` | Store a durable fact verbatim (with pre-write dedup check, optional `infer` & `force`) |
+| `mem0_update` | Update an existing memory by ID (ownership-checked) |
+| `mem0_delete` | Delete an obsolete memory by ID (ownership-checked) |
+| `mem0_list` | Paginated read-only listing (`limit`, `offset`) |
+| `mem0_status` | Read-only health, collection count, breaker state, and recall/sync diagnostics |
+
+---
+
+## Offline Maintenance CLI
+
+```bash
+# Safe dry-run preview (default — zero writes)
+PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
+  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --dry-run
+
+# Apply changes (writes a 0600 rollback snapshot under $HERMES_HOME/backups/ first)
+PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
+  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --apply
+```
+
+---
+
+## Development & Testing
+
+```bash
+PYTHONPATH=~/.hermes/hermes-agent:.. \
+  ~/.hermes/hermes-agent/venv/bin/python -m pytest -v
+```
+
+- **Technical Specification**: [docs/spec.md](docs/spec.md)
+- **Optimization Review**: [docs/optimization-review.md](docs/optimization-review.md)
+- **Related Reference**: [DSH-Mem0](https://github.com/light-cheng/DSH-Mem0)
+
+## License
+
+Dual-licensed under Apache-2.0 AND MIT (see [LICENSE](LICENSE)).
