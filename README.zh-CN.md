@@ -162,6 +162,22 @@ PYTHONPATH=~/.hermes/hermes-agent \
 
 ---
 
+## 隐私与风险披露
+
+- **来源与演化谱系**：**Derived from `mem0`** —— 基于上游 [`mem0ai/mem0`](https://github.com/mem0ai/mem0) 的 `integrations/hermes-plugin-mem0` v1.3.0 演化，并以独立插件（`hermes-mem0`）形式维护，核心架构与能力差异包括：
+  - 分层配置（`环境变量 < mem0.json < hermes-mem0.json`）及 Hermes Desktop / Dashboard 声明式配置面板（`config_schema.py`，支持密钥脱敏与 `0600` 原子写入）。
+  - Embedder 感知截断、`agent_context` 与群聊 Bot 消息隔离、中英文噪声过滤以及同轮显式写入去重。
+  - 分数阈值与 Token 预算感知的 `prefetch`、Hermes v2 `on_pre_compress` 压缩前 Checkpoint、OSS 模式零依赖 Dense + BM25+ 混合检索。
+  - 多 Agent 身份与作用域治理（自动 `agent_id` 解析、`identity_signature()`、`agent_scope` / `agent_boost`、`workspace_boost`、`on_profile_created`）、只读诊断工具（`mem0_status`、`mem0_list`）、写入前相似查重（`mem0_add`）以及离线记忆治理脚本（`_maintain.py`）。
+- **网络与数据流向**：对话轮次（触发 `sync_turn` 或 `on_pre_compress` 时）、显式记忆读写操作与召回查询会发送至用户配置的 Mem0 后端：
+  - **Platform 模式**：发送至 Mem0 云端接口（`api.mem0.ai`）。
+  - **Self-Hosted / OSS 模式**：仅发送至用户自行配置的 LLM、Embedder 与 Vector Store 端点。
+  - 凭据统一通过 Hermes `secret_scope` / `$HERMES_HOME/.env` 管理（OSS 配置文件 `$HERMES_HOME/hermes-mem0.json` 以 `0600` 权限保存），在状态诊断与配置视图中严格脱敏，绝不写入日志。
+- **上游遥测说明**：底层 `mem0ai` Python 库默认开启匿名 PostHog 使用遥测；用户可在环境变量或 `$HERMES_HOME/.env` 中设置 `MEM0_TELEMETRY=false` 将其关闭。
+- **本地安装与容器启动**：执行交互式初始化（`hermes memory setup`）并选择本地模式时，可能会在宿主机启动本地 Docker（`pgvector`）与 Ollama 容器/服务。
+
+---
+
 ## 开发与测试
 
 ```bash
