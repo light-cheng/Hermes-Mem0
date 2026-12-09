@@ -350,6 +350,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._last_sync_status = "never"
         self._last_sync_ts: str | None = None
         self._consecutive_failures, self._breaker_open_until = 0, 0.0  # circuit breaker state
+        self._notice_callback = None
+        self._breaker_notice_sent = False
         self._breaker_lock, self._sync_lock, self._prefetch_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._turn_state_lock, self._compress_lock = threading.Lock(), threading.Lock()
 
@@ -417,18 +419,41 @@ class Mem0MemoryProvider(MemoryProvider):
             msg += self._oss_hint(" (check that {vs} is running)")
         return msg
 
+    def _emit_notice(self, text: str, *, level: str = "warn", key: str = "hermes-mem0:breaker-open") -> None:
+        """Emit a Hermes 1.0+ AgentNotice if notice_callback is available; no-op otherwise."""
+        cb = self._notice_callback
+        if cb is None:
+            return
+        with suppress(Exception):
+            from agent.credits_tracker import AgentNotice
+
+            notice = AgentNotice(text=text, level=level, kind="sticky", key=key, id=key)
+            cb(notice)
+
     def _record_success(self):
         with self._breaker_lock:
             self._consecutive_failures = 0
+            self._breaker_notice_sent = False
 
     def _record_failure(self):
+        should_notify = False
         with self._breaker_lock:
             self._consecutive_failures = count = self._consecutive_failures + 1
             if count >= _BREAKER_THRESHOLD:
                 self._breaker_open_until = time.monotonic() + _BREAKER_COOLDOWN_SECS
+                if not self._breaker_notice_sent:
+                    self._breaker_notice_sent = True
+                    should_notify = True
         if count >= _BREAKER_THRESHOLD:
             hint = self._oss_hint(" Check that your {vs} vector store is running and reachable.", "unknown")
             logger.warning("Mem0 circuit breaker tripped after %d consecutive failures. Pausing API calls for %ds.%s", count, _BREAKER_COOLDOWN_SECS, hint)
+            if should_notify:
+                self._emit_notice(
+                    f"Mem0 memory degraded: circuit breaker open after {count} consecutive failures "
+                    f"(pausing calls for {_BREAKER_COOLDOWN_SECS}s).{hint}",
+                    level="warn",
+                    key="hermes-mem0:breaker-open",
+                )
 
     def _try(self, call, log, msg: str):
         """Background-path wrapper: run ``call`` under the breaker; on error log ``msg`` and return None."""
@@ -453,6 +478,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._channel = kwargs.get("platform") or "cli"
         self._agent_context = str(kwargs.get("agent_context") or "primary").strip().lower()
         self._workspace = normalize_workspace(kwargs.get("agent_workspace"))
+        cb = kwargs.get("notice_callback")
+        self._notice_callback = cb if callable(cb) else None
+        self._breaker_notice_sent = False
 
         default_sync_max = infer_default_sync_max_chars(cfg)
         self._sync_max_chars = _parse_int(cfg, "sync_max_chars", default_sync_max)

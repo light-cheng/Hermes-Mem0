@@ -26,6 +26,7 @@ An enhanced [Mem0](https://mem0.ai) long-term memory provider plugin for **Herme
 
 ### Observability & Long-term Governance (P1)
 - **Deterministic Recall Indicator (`recall_status()`)**: Reports `RecallStatus(provider_label="Mem0", count=n)` for the current turn only (never stale across turns).
+- **Circuit-Breaker Degradation Notices (`notice_callback`)**: Supports Hermes 1.0.0 `notice_callback` to emit a sticky `AgentNotice` warning once when the Mem0 circuit breaker opens (and resets on backend recovery), while safely no-oping on older Hermes versions.
 - **Read-only Diagnostic Tools**:
   - `mem0_status`: Inspect mode, backend connectivity, Qdrant collection count, circuit breaker state, workspace, hybrid mode, and last recall/sync status—works even when the breaker is open and strictly redacts all secrets.
   - `mem0_list`: Paginated browsing (`limit`, `offset`) of stored memories for the active `user_id`.
@@ -139,12 +140,12 @@ hermes memory status
 
 ```bash
 # Safe dry-run preview (default — zero writes)
-PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
-  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --dry-run
+PYTHONPATH=~/.hermes/hermes-agent \
+  ~/.hermes/hermes-agent/venv/bin/python ~/.hermes/plugins/hermes-mem0/_maintain.py --dry-run
 
 # Apply changes (writes a 0600 rollback snapshot under $HERMES_HOME/backups/ first)
-PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
-  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --apply
+PYTHONPATH=~/.hermes/hermes-agent \
+  ~/.hermes/hermes-agent/venv/bin/python ~/.hermes/plugins/hermes-mem0/_maintain.py --apply
 ```
 
 ---

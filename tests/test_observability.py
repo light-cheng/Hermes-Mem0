@@ -408,3 +408,107 @@ def test_platform_backend_list_memories_and_health_stats(plugin, monkeypatch):
     err_stats = pb.health_stats(user_id="u-plat")
     assert err_stats["backend_ok"] is False
     assert "m0-platform-secret-999" not in (err_stats["error"] or "")
+
+
+@dataclass(frozen=True)
+class _StubAgentNotice:
+    text: str
+    level: str = "info"
+    kind: str = "sticky"
+    ttl_ms: int | None = None
+    key: str | None = None
+    id: str | None = None
+
+
+def test_notice_callback_fires_once_per_trip_and_resets_on_recovery(plugin, monkeypatch):
+    credits_mod = types.ModuleType("agent.credits_tracker")
+    credits_mod.AgentNotice = _StubAgentNotice
+    monkeypatch.setitem(sys.modules, "agent.credits_tracker", credits_mod)
+
+    notices: list[_StubAgentNotice] = []
+    provider, _ = _make_provider(
+        plugin,
+        monkeypatch,
+        {"mode": "oss", "user_id": "test-u"},
+        notice_callback=notices.append,
+    )
+    try:
+        # Below threshold: no notice
+        for _ in range(plugin._BREAKER_THRESHOLD - 1):
+            provider._record_failure()
+        assert notices == []
+
+        # Hitting threshold: fires exactly once with expected AgentNotice fields
+        provider._record_failure()
+        assert len(notices) == 1
+        assert notices[0].level == "warn"
+        assert notices[0].kind == "sticky"
+        assert notices[0].key == "hermes-mem0:breaker-open"
+        assert notices[0].id == "hermes-mem0:breaker-open"
+        assert "circuit breaker open" in notices[0].text.lower()
+
+        # Additional failures while already open do NOT emit duplicate notices
+        for _ in range(3):
+            provider._record_failure()
+        assert len(notices) == 1
+
+        # Recovery resets state; subsequent trip emits a fresh notice
+        provider._record_success()
+        assert provider._breaker_notice_sent is False
+        for _ in range(plugin._BREAKER_THRESHOLD):
+            provider._record_failure()
+        assert len(notices) == 2
+        assert notices[1].key == "hermes-mem0:breaker-open"
+    finally:
+        provider.shutdown()
+
+
+def test_notice_callback_errors_and_missing_api_safely_noop(plugin, monkeypatch):
+    credits_mod = types.ModuleType("agent.credits_tracker")
+    credits_mod.AgentNotice = _StubAgentNotice
+    monkeypatch.setitem(sys.modules, "agent.credits_tracker", credits_mod)
+
+    # 1. Callback raising an exception must never crash _record_failure
+    def exploding_cb(_notice):
+        raise RuntimeError("notice UI failure")
+
+    provider, _ = _make_provider(
+        plugin,
+        monkeypatch,
+        {"mode": "platform"},
+        notice_callback=exploding_cb,
+    )
+    try:
+        for _ in range(plugin._BREAKER_THRESHOLD):
+            provider._record_failure()
+        assert provider._is_breaker_open() is True
+    finally:
+        provider.shutdown()
+
+    # 2. Missing notice_callback cleanly no-ops
+    provider_no_cb, _ = _make_provider(plugin, monkeypatch, {"mode": "platform"})
+    try:
+        assert provider_no_cb._notice_callback is None
+        for _ in range(plugin._BREAKER_THRESHOLD):
+            provider_no_cb._record_failure()
+        assert provider_no_cb._is_breaker_open() is True
+    finally:
+        provider_no_cb.shutdown()
+
+    # 3. Missing AgentNotice (older Hermes) cleanly no-ops even when callback is provided
+    empty_credits = types.ModuleType("agent.credits_tracker")
+    monkeypatch.setitem(sys.modules, "agent.credits_tracker", empty_credits)
+    called = []
+    provider_old_hermes, _ = _make_provider(
+        plugin,
+        monkeypatch,
+        {"mode": "platform"},
+        notice_callback=called.append,
+    )
+    try:
+        for _ in range(plugin._BREAKER_THRESHOLD):
+            provider_old_hermes._record_failure()
+        assert provider_old_hermes._is_breaker_open() is True
+        assert called == []
+    finally:
+        provider_old_hermes.shutdown()

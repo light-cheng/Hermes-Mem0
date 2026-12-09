@@ -26,6 +26,7 @@
 
 ### P1：可观测性与长期治理
 - **确定性命中指示（`recall_status()`）**：每轮准确上报 `RecallStatus(provider_label="Mem0", count=n)`，未命中立即清零，绝不残留上一轮计数。
+- **断路器降级通知（`notice_callback`）**：支持 Hermes 1.0.0 `notice_callback`，断路器触发时发送一次持久 `AgentNotice` 告警（后端恢复后重置），旧版 Hermes 自动静默降级。
 - **只读诊断工具**：
   - `mem0_status`：查看运行模式、后端连通性、Qdrant 集合条数、断路器状态、当前工作区、混合检索状态与最近召回/同步记录；断路器打开或后端不可用时仍可返回可读诊断，且严格脱敏不泄露密钥。
   - `mem0_list`：按 `limit` / `offset` 分页浏览当前 `user_id` 下的存量记忆。
@@ -139,12 +140,12 @@ hermes memory status
 
 ```bash
 # 默认 dry-run 预览（零写入）
-PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
-  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --dry-run
+PYTHONPATH=~/.hermes/hermes-agent \
+  ~/.hermes/hermes-agent/venv/bin/python ~/.hermes/plugins/hermes-mem0/_maintain.py --dry-run
 
 # 确认后执行（变更前自动在 $HERMES_HOME/backups/ 生成 0600 回滚快照）
-PYTHONPATH=~/.hermes/hermes-agent:~/.hermes/plugins \
-  ~/.hermes/hermes-agent/venv/bin/python -m hermes-mem0._maintain --apply
+PYTHONPATH=~/.hermes/hermes-agent \
+  ~/.hermes/hermes-agent/venv/bin/python ~/.hermes/plugins/hermes-mem0/_maintain.py --apply
 ```
 
 ---

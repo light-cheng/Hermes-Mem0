@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import stat
+import subprocess
 import sys
+import types
 import unicodedata
 from pathlib import Path
 
@@ -416,3 +419,65 @@ def test_cli_arg_parser_flags():
     assert apply_args.user_id == "test-user"
     assert apply_args.collection == "mem0_test"
     assert apply_args.no_llm is True
+
+
+def test_load_backend_module_standalone_and_package_modes(monkeypatch):
+    # Clean any cached standalone synthetic package entries after the test.
+    for mod_name in list(sys.modules):
+        if mod_name == "_hermes_mem0_standalone" or mod_name.startswith("_hermes_mem0_standalone."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    # 1. Standalone script mode (__package__ == "")
+    sys_path_before = list(sys.path)
+    monkeypatch.setattr(maintain, "__package__", "")
+    try:
+        backend_mod = maintain._load_backend_module()
+        assert hasattr(backend_mod, "OSSBackend")
+        assert hasattr(backend_mod, "PlatformBackend")
+        assert hasattr(backend_mod, "SelfHostedBackend")
+        assert hasattr(backend_mod, "fuse_dense_and_bm25")
+        assert sys.path == sys_path_before
+
+        # Relative sibling imports inside _backend.py (e.g. _oss_providers, _openai_llm) also resolve.
+        oss_providers = importlib.import_module("_hermes_mem0_standalone._oss_providers")
+        openai_llm = importlib.import_module("_hermes_mem0_standalone._openai_llm")
+        assert oss_providers is not None
+        assert openai_llm is not None
+    finally:
+        for mod_name in list(sys.modules):
+            if mod_name == "_hermes_mem0_standalone" or mod_name.startswith("_hermes_mem0_standalone."):
+                sys.modules.pop(mod_name, None)
+
+    # 2. Package mode (__package__ set)
+    pkg_name = "test_pkg_maintain_loader"
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(ROOT)]  # type: ignore[attr-defined]
+    pkg.__package__ = pkg_name
+    monkeypatch.setitem(sys.modules, pkg_name, pkg)
+
+    spec = importlib.util.spec_from_file_location(f"{pkg_name}._maintain", ROOT / "_maintain.py")
+    assert spec is not None and spec.loader is not None
+    pkg_maintain = importlib.util.module_from_spec(spec)
+    pkg_maintain.__package__ = pkg_name
+    monkeypatch.setitem(sys.modules, spec.name, pkg_maintain)
+    spec.loader.exec_module(pkg_maintain)
+    try:
+        pkg_backend = pkg_maintain._load_backend_module()
+        assert pkg_backend.__name__ == f"{pkg_name}._backend"
+        assert hasattr(pkg_backend, "OSSBackend")
+    finally:
+        for mod_name in list(sys.modules):
+            if mod_name == pkg_name or mod_name.startswith(f"{pkg_name}."):
+                sys.modules.pop(mod_name, None)
+
+
+def test_maintain_cli_standalone_help_subprocess():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "_maintain.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for flag in ("--dry-run", "--apply", "--no-llm", "--cluster-threshold", "--collection"):
+        assert flag in proc.stdout
