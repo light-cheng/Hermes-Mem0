@@ -40,6 +40,12 @@ An enhanced [Mem0](https://mem0.ai) long-term memory provider plugin for **Herme
 - **Light Workspace Weighting (`agent_workspace`)**: Tags writes with normalized `metadata.workspace` (git repo root name or directory basename) and lightly boosts matching workspace memories (`workspace_boost: 1.1`) *after* raw-score threshold filtering, preserving global personal memory continuity.
 - **Zero-dependency Dense + BM25 Hybrid Search (`hybrid_search: true`)**: Fuses dense vector recall with Okapi BM25+ lexical scoring (supporting CLI flags, error codes, identifiers, and CJK unigrams/bigrams) in OSS mode—works immediately on existing Qdrant collections without re-indexing.
 
+### Multi-Agent & Group Chat Support (v0.1.3)
+- **Automatic `agent_id` Resolution & Gateway Cache Invalidation (`identity_signature()`)**: Resolves `agent_id` automatically with precedence `explicit non-default config > agent_identity > profile dir name > "hermes"`, attaches `metadata.agent_id` on every write, and exposes a cheap read-only `identity_signature()` so multiplexed gateways bust cached agents when `mode`, `user_id`, `agent_id`, or `agent_scope` changes.
+- **Per-Agent Retrieval Scope (`agent_scope` & `agent_boost`)**: Supports `"boost"` (default: recall all user memories and boost current-agent hits via `agent_boost: 1.1`, smoothly combined with `workspace_boost` after raw-score threshold filtering), `"global"` (all agents equally), and `"strict"` (filter strictly to the current `agent_id`).
+- **Group Chat Bot-Turn Filtering (`sync_skip_bot_turns`)**: Honors Hermes `turn_author` (`sync_turn`) and `author_is_bot` (`on_turn_start`) to skip extracting memories from other bots' messages in multi-bot group chats by default (`sync_skip_bot_turns: true`).
+- **Automatic Profile Bootstrap (`on_profile_created`)**: When a new Hermes profile is created, automatically copies the default profile's Mem0 config into the new profile's `hermes-mem0.json` (`0600`) with `agent_id` set to the profile name—never overwriting an existing config.
+
 ---
 
 ## Installation
@@ -68,6 +74,7 @@ Example `$HERMES_HOME/hermes-mem0.json` (OSS mode with Qdrant):
   "sync_max_chars": 3000,
   "sync_allowed_contexts": ["primary"],
   "sync_filter_enabled": true,
+  "sync_skip_bot_turns": true,
   "sync_dedup_threshold": 0.85,
   "prefetch_top_k": 10,
   "prefetch_min_score": 0.35,
@@ -79,6 +86,8 @@ Example `$HERMES_HOME/hermes-mem0.json` (OSS mode with Qdrant):
   "pre_compress_max_chars": 12000,
   "add_dedup_threshold": 0.92,
   "workspace_boost": 1.1,
+  "agent_scope": "boost",
+  "agent_boost": 1.1,
   "hybrid_search": true,
   "oss": {
     "llm": {

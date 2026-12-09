@@ -75,6 +75,7 @@ _CLIENT_ERROR_TYPES = ("MemoryNotFoundError", "ValidationError")
 # Placeholder user_id. initialize() treats it as "no operator-configured user_id"
 # so legacy mem0.json files written by the wizard don't override gateway-native ids.
 _DEFAULT_USER_ID = "hermes-user"
+_DEFAULT_AGENT_ID = "hermes"
 
 # sync_turn sends the whole turn to the backend for fact extraction. OSS embedding
 # models often have small context windows (bge-small-zh-v1.5: 512 tokens ≈ 500 chars;
@@ -101,16 +102,20 @@ _DEFAULT_PRE_COMPRESS_MAX_MESSAGES = 40
 _DEFAULT_PRE_COMPRESS_MAX_CHARS = 12000
 _DEFAULT_ADD_DEDUP_THRESHOLD = 0.92
 _DEFAULT_WORKSPACE_BOOST = 1.1
+_DEFAULT_AGENT_SCOPE = "boost"
+_DEFAULT_AGENT_BOOST = 1.1
 
 _OSS_SECRET_KEYS = frozenset({"api_key", "password", "secret", "token"})
 _OSS_REDACTED_SENTINEL = "__REDACTED__"
 _VALID_MODES = frozenset({"platform", "oss"})
+_VALID_AGENT_SCOPES = frozenset({"global", "boost", "strict"})
 _TEXT_CONFIG_KEYS = frozenset({"user_id", "agent_id", "host"})
 _BOOL_CONFIG_KEYS = frozenset({
     "rerank",
     "sync_enabled",
     "pre_compress_enabled",
     "sync_filter_enabled",
+    "sync_skip_bot_turns",
     "hybrid_search",
 })
 _INT_CONFIG_BOUNDS: dict[str, tuple[int | None, int | None]] = {
@@ -128,9 +133,10 @@ _FLOAT_CONFIG_BOUNDS: dict[str, tuple[float | None, float | None]] = {
     "prefetch_min_score": (0.0, 1.0),
     "add_dedup_threshold": (0.0, 1.0),
     "workspace_boost": (1.0, None),
+    "agent_boost": (1.0, None),
 }
 _DECLARED_CONFIG_KEYS = (
-    frozenset({"mode", "api_key", "oss", "sync_allowed_contexts"})
+    frozenset({"mode", "api_key", "oss", "sync_allowed_contexts", "agent_scope"})
     | _TEXT_CONFIG_KEYS
     | _BOOL_CONFIG_KEYS
     | frozenset(_INT_CONFIG_BOUNDS)
@@ -384,6 +390,31 @@ def _parse_allowed_contexts(cfg: dict, key: str, default: frozenset[str]) -> set
     return set(default)
 
 
+def _parse_agent_scope(cfg: dict, key: str = "agent_scope", default: str = _DEFAULT_AGENT_SCOPE) -> str:
+    raw = cfg.get(key)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in _VALID_AGENT_SCOPES:
+            return val
+    logger.warning("Invalid %s=%r; falling back to %s", key, raw, default)
+    return default
+
+
+def _profile_name_from_home(hermes_home: str | Path | None) -> str:
+    """Return profile name when ``hermes_home`` is under ``.../profiles/<name>``."""
+    if not hermes_home:
+        return ""
+    try:
+        p = Path(str(hermes_home))
+        if p.parent.name == "profiles" and p.name.strip():
+            return p.name.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _load_config() -> dict:
     """Env vars provide defaults; $HERMES_HOME/mem0.json and $HERMES_HOME/hermes-mem0.json
     override individual keys in order (env < mem0.json < hermes-mem0.json).
@@ -397,7 +428,7 @@ def _load_config() -> dict:
     # A scope-less multiplex caller raises here on purpose — that is a spawn-site bug, and
     # swallowing it would silently route the turn's memories to the default profile.
     config = {"mode": get_secret("MEM0_MODE", "") or "platform", "host": get_secret("MEM0_HOST", "") or "",
-              "agent_id": get_secret("MEM0_AGENT_ID", "") or "hermes", "oss": {}}
+              "agent_id": get_secret("MEM0_AGENT_ID", "") or _DEFAULT_AGENT_ID, "oss": {}}
     if user_id := get_secret("MEM0_USER_ID", ""):  # only when explicitly configured, so initialize() can fall back to the gateway-native id
         config["user_id"] = user_id
     hermes_home = get_hermes_home()
@@ -482,9 +513,11 @@ class Mem0MemoryProvider(MemoryProvider):
     def __init__(self):
         self._config = self._backend = self._sync_thread = self._prefetch_thread = self._compress_thread = None
         self._compress_threads: list[threading.Thread] = []
-        self._mode, self._api_key, self._host, self._user_id, self._agent_id = "platform", "", "", _DEFAULT_USER_ID, "hermes"
+        self._mode, self._api_key, self._host, self._user_id, self._agent_id = "platform", "", "", _DEFAULT_USER_ID, _DEFAULT_AGENT_ID
         self._rerank_default, self._channel = False, "cli"  # channel = gateway name (cli/telegram/discord/...)
         self._agent_context = "primary"
+        self._agent_scope = _DEFAULT_AGENT_SCOPE
+        self._agent_boost = _DEFAULT_AGENT_BOOST
         self._workspace = ""
         self._workspace_boost = _DEFAULT_WORKSPACE_BOOST
         self._hybrid_search = False
@@ -492,7 +525,9 @@ class Mem0MemoryProvider(MemoryProvider):
         self._sync_max_chars = _SYNC_MSG_MAX_CHARS
         self._sync_allowed_contexts: set[str] = set(_DEFAULT_SYNC_ALLOWED_CONTEXTS)
         self._sync_filter_enabled = True
+        self._sync_skip_bot_turns = True
         self._sync_dedup_threshold = _DEFAULT_SYNC_DEDUP_THRESHOLD
+        self._turn_author_is_bot: bool = False
         self._prefetch_max_chars = _PREFETCH_MAX_CHARS
         self._prefetch_top_k = _DEFAULT_PREFETCH_TOP_K
         self._prefetch_min_score = _DEFAULT_PREFETCH_MIN_SCORE
@@ -526,6 +561,58 @@ class Mem0MemoryProvider(MemoryProvider):
         if cfg.get("mode", "platform") == "oss":
             return bool(cfg.get("oss", {}).get("vector_store"))
         return bool(cfg.get("api_key") or cfg.get("host"))  # platform needs a key; self-hosted a host (key optional with AUTH_DISABLED)
+
+    def identity_signature(self) -> dict[str, Any]:
+        """Return identity-mapping values that bust a cached gateway agent on change.
+
+        Cheap, read-only, and safe on an uninitialized instance.
+        """
+        try:
+            cfg = _load_config()
+        except Exception:
+            cfg = {}
+        mode = cfg.get("mode") if isinstance(cfg.get("mode"), str) and cfg.get("mode").strip() else "platform"
+        user_id = cfg.get("user_id") if isinstance(cfg.get("user_id"), str) else ""
+        agent_id = cfg.get("agent_id") if isinstance(cfg.get("agent_id"), str) and cfg.get("agent_id").strip() else _DEFAULT_AGENT_ID
+        agent_scope = _parse_agent_scope(cfg)
+        return {
+            "hermes_mem0.mode": mode,
+            "hermes_mem0.user_id": user_id,
+            "hermes_mem0.agent_id": agent_id,
+            "hermes_mem0.agent_scope": agent_scope,
+        }
+
+    def on_profile_created(self, profile_name: str, hermes_home: str) -> None:
+        """Bootstrap ``hermes-mem0.json`` for a newly created profile from the default profile."""
+        try:
+            target_home = Path(hermes_home)
+            target_path = target_home / "hermes-mem0.json"
+            if target_path.exists():
+                return
+
+            try:
+                import hermes_constants
+                default_home = Path(hermes_constants.account_default_hermes_home())
+            except Exception:
+                default_home = Path.home() / ".hermes"
+
+            if target_home.resolve() == default_home.resolve():
+                return
+
+            source_cfg = read_json_or_empty(default_home / "hermes-mem0.json")
+            if not source_cfg:
+                source_cfg = read_json_or_empty(default_home / "mem0.json")
+            if not source_cfg:
+                return
+
+            new_cfg = dict(source_cfg)
+            new_cfg["agent_id"] = profile_name
+            new_cfg.setdefault("agent_scope", _DEFAULT_AGENT_SCOPE)
+            new_cfg.setdefault("sync_skip_bot_turns", True)
+            target_home.mkdir(parents=True, exist_ok=True)
+            atomic_json_write(target_path, new_cfg, mode=0o600)
+        except Exception as exc:
+            logger.warning("Failed to bootstrap hermes-mem0 config for profile %r: %s", profile_name, exc)
 
     def save_config(self, values, hermes_home):
         """Merge-write config to $HERMES_HOME/hermes-mem0.json."""
@@ -570,7 +657,9 @@ class Mem0MemoryProvider(MemoryProvider):
 
         placeholders: dict[str, str] = {
             "user_id": _DEFAULT_USER_ID,
-            "agent_id": "hermes",
+            "agent_id": _DEFAULT_AGENT_ID,
+            "agent_scope": _DEFAULT_AGENT_SCOPE,
+            "agent_boost": str(_DEFAULT_AGENT_BOOST),
             "sync_max_chars": str(infer_default_sync_max_chars(merged)),
             "sync_allowed_contexts": json.dumps(sorted(_DEFAULT_SYNC_ALLOWED_CONTEXTS)),
             "sync_dedup_threshold": str(_DEFAULT_SYNC_DEDUP_THRESHOLD),
@@ -617,6 +706,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 if not isinstance(raw, str) or raw.strip() not in _VALID_MODES:
                     raise ValueError(f"Invalid value for 'mode': must be one of {sorted(_VALID_MODES)}")
                 updates[key] = raw.strip()
+            elif key == "agent_scope":
+                if not isinstance(raw, str) or raw.strip().lower() not in _VALID_AGENT_SCOPES:
+                    raise ValueError(f"Invalid value for 'agent_scope': must be one of {sorted(_VALID_AGENT_SCOPES)}")
+                updates[key] = raw.strip().lower()
             elif key in _TEXT_CONFIG_KEYS:
                 if not isinstance(raw, str):
                     raise ValueError(f"Invalid text value for '{key}'")
@@ -749,7 +842,15 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._config = cfg = _load_config()
-        self._mode, self._api_key, self._host, self._agent_id = cfg.get("mode", "platform"), cfg.get("api_key", ""), cfg.get("host", ""), cfg.get("agent_id", "hermes")
+        self._mode, self._api_key, self._host = cfg.get("mode", "platform"), cfg.get("api_key", ""), cfg.get("host", "")
+        # agent_id precedence: explicit non-default config > kwargs agent_identity > profile dir name > _DEFAULT_AGENT_ID.
+        configured_agent = cfg.get("agent_id")
+        configured_agent_str = configured_agent.strip() if isinstance(configured_agent, str) else ""
+        explicit_agent = configured_agent_str if (configured_agent_str and configured_agent_str != _DEFAULT_AGENT_ID) else ""
+        raw_identity = kwargs.get("agent_identity")
+        kw_identity = raw_identity.strip() if isinstance(raw_identity, str) else ""
+        profile_agent = _profile_name_from_home(kwargs.get("hermes_home"))
+        self._agent_id = explicit_agent or kw_identity or profile_agent or _DEFAULT_AGENT_ID
         # user_id precedence: operator-configured (env/mem0.json) > gateway-native id (kwargs) > _DEFAULT_USER_ID.
         # The literal placeholder counts as unset so wizard users still get gateway-native ids.
         configured = cfg.get("user_id")
@@ -758,6 +859,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._rerank_default = _parse_bool(cfg, "rerank", False)
         self._channel = kwargs.get("platform") or "cli"
         self._agent_context = str(kwargs.get("agent_context") or "primary").strip().lower()
+        self._agent_scope = _parse_agent_scope(cfg, "agent_scope", _DEFAULT_AGENT_SCOPE)
+        self._agent_boost = _parse_float(cfg, "agent_boost", _DEFAULT_AGENT_BOOST, min_val=1.0)
         self._workspace = normalize_workspace(kwargs.get("agent_workspace"))
         cb = kwargs.get("notice_callback")
         self._notice_callback = cb if callable(cb) else None
@@ -768,7 +871,10 @@ class Mem0MemoryProvider(MemoryProvider):
         self._sync_enabled = _parse_bool(cfg, "sync_enabled", True)
         self._sync_allowed_contexts = _parse_allowed_contexts(cfg, "sync_allowed_contexts", _DEFAULT_SYNC_ALLOWED_CONTEXTS)
         self._sync_filter_enabled = _parse_bool(cfg, "sync_filter_enabled", True)
+        self._sync_skip_bot_turns = _parse_bool(cfg, "sync_skip_bot_turns", True)
         self._sync_dedup_threshold = _parse_float(cfg, "sync_dedup_threshold", _DEFAULT_SYNC_DEDUP_THRESHOLD, min_val=0.0, max_val=1.0)
+        with self._turn_state_lock:
+            self._turn_author_is_bot = False
 
         self._prefetch_max_chars = _parse_int(cfg, "prefetch_max_chars", _PREFETCH_MAX_CHARS)
         self._prefetch_top_k = _parse_int(cfg, "prefetch_top_k", _DEFAULT_PREFETCH_TOP_K, min_val=1, max_val=50)
@@ -789,19 +895,35 @@ class Mem0MemoryProvider(MemoryProvider):
             atexit.register(self.shutdown)
             self._atexit_registered = True
 
+    def _matches_current_agent(self, item: dict) -> bool:
+        """True when ``item`` belongs to ``self._agent_id`` (top-level or metadata)."""
+        if not isinstance(item, dict) or not self._agent_id:
+            return False
+        if item.get("agent_id") == self._agent_id:
+            return True
+        meta = item.get("metadata")
+        return isinstance(meta, dict) and meta.get("agent_id") == self._agent_id
+
     def _search(self, query: str, top_k: int = 10, rerank: bool = False, backend=None) -> list:
-        # Scoped to user_id only — by design — so recall surfaces memories from any gateway/agent under this
-        # principal; writes attach agent_id and metadata.channel so narrower views remain possible at query time.
-        return (backend or self._backend).search(
+        # Scoped to user_id at the backend; agent_scope ("strict"|"boost"|"global") controls
+        # per-agent filtering/ranking so cross-agent recall remains configurable without re-indexing.
+        strict = self._agent_scope == "strict"
+        candidate_k = max(top_k * 3, 30) if strict else top_k
+        results = (backend or self._backend).search(
             query,
             filters={"user_id": self._user_id},
-            top_k=top_k,
+            top_k=candidate_k,
             rerank=rerank,
             hybrid=self._hybrid_search,
         )
+        if strict and isinstance(results, list):
+            return [r for r in results if self._matches_current_agent(r)][:top_k]
+        return results
 
     def _add(self, messages: list, infer: bool, extra_metadata: dict[str, Any] | None = None):
         metadata = {"channel": self._channel} if self._channel else {}
+        if self._agent_id:
+            metadata["agent_id"] = self._agent_id
         if self._workspace:
             metadata["workspace"] = self._workspace
         if extra_metadata:
@@ -821,6 +943,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         with self._turn_state_lock:
             self._turn_added_texts.clear()
+            self._turn_author_is_bot = bool(kwargs.get("author_is_bot", False))
         raw_remaining = kwargs.get("remaining_tokens")
         remaining_tokens = raw_remaining if isinstance(raw_remaining, int) and not isinstance(raw_remaining, bool) else None
         self._start_prefetch(message, remaining_tokens=remaining_tokens)
@@ -838,9 +961,14 @@ class Mem0MemoryProvider(MemoryProvider):
                 return max(200, min(base, remaining_tokens // 4))
         return self._prefetch_max_tokens if self._prefetch_max_tokens > 0 else None
 
-    def _rank_with_workspace_boost(self, results: list[dict]) -> list[dict]:
-        """Sort results descending by workspace-boosted rank score without mutating dicts."""
-        boost = self._workspace_boost if (self._workspace and self._workspace_boost > 1.0) else 1.0
+    def _rank_results(self, results: list[dict]) -> list[dict]:
+        """Sort results descending by workspace- and agent-boosted rank score without mutating dicts."""
+        ws_boost = self._workspace_boost if (self._workspace and self._workspace_boost > 1.0) else 1.0
+        ag_boost = (
+            self._agent_boost
+            if (self._agent_scope == "boost" and self._agent_id and self._agent_boost > 1.0)
+            else 1.0
+        )
 
         def _sort_key(item: dict) -> tuple[bool, float]:
             raw_score = item.get("score")
@@ -853,11 +981,14 @@ class Mem0MemoryProvider(MemoryProvider):
             if not math.isfinite(score_val):
                 return (False, 0.0)
             meta = item.get("metadata")
-            if boost > 1.0 and isinstance(meta, dict) and meta.get("workspace") == self._workspace:
-                return (True, score_val * boost)
-            return (True, score_val)
+            ws_match = ws_boost > 1.0 and isinstance(meta, dict) and meta.get("workspace") == self._workspace
+            ag_match = ag_boost > 1.0 and self._matches_current_agent(item)
+            mult = (ws_boost if ws_match else 1.0) * (ag_boost if ag_match else 1.0)
+            return (True, score_val * mult)
 
         return sorted(results, key=_sort_key, reverse=True)
+
+    _rank_with_workspace_boost = _rank_results
 
     def _format_prefetch_results(self, results: list | None, effective_budget: int | None) -> tuple[str, int]:
         """Filter by min_score on raw score, sort descending with workspace boost, and trim to ``effective_budget`` tokens."""
@@ -888,7 +1019,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not filtered:
             return "", 0
 
-        ranked = self._rank_with_workspace_boost(filtered)
+        ranked = self._rank_results(filtered)
 
         header = "## Mem0 Memory\n"
         if effective_budget is None:
@@ -992,7 +1123,15 @@ class Mem0MemoryProvider(MemoryProvider):
             count = self._last_recall_count
         return RecallStatus(provider_label="Mem0", count=count) if count > 0 else None
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+    def sync_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        messages: list[dict[str, Any]] | None = None,
+        turn_author: dict[str, Any] | None = None,
+    ) -> None:
         """Send the turn to Mem0 for server-side fact extraction (non-blocking)."""
         if not getattr(self, "_sync_enabled", True):
             self._set_sync_status("skipped_disabled")
@@ -1006,6 +1145,15 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._agent_context not in self._sync_allowed_contexts:
             logger.debug("Skipping Mem0 sync_turn for disallowed agent_context=%s", self._agent_context)
             self._set_sync_status(f"skipped_context:{self._agent_context}")
+            return
+        if isinstance(turn_author, dict):
+            is_bot = bool(turn_author.get("is_bot"))
+        else:
+            with self._turn_state_lock:
+                is_bot = self._turn_author_is_bot
+        if self._sync_skip_bot_turns and is_bot:
+            logger.debug("Skipping Mem0 sync_turn (bot turn)")
+            self._set_sync_status("skipped_bot_turn")
             return
 
         user_clean = strip_memory_context(user_content or "")
@@ -1110,7 +1258,7 @@ class Mem0MemoryProvider(MemoryProvider):
         results = self._search(args["query"], top_k, rerank)
         if not results:
             return json.dumps({"result": "No relevant memories found."})
-        ranked = self._rank_with_workspace_boost([r for r in results if isinstance(r, dict)])
+        ranked = self._rank_results([r for r in results if isinstance(r, dict)])
         items = [{"id": r.get("id"), "memory": r.get("memory", ""), "score": r.get("score", 0)} for r in ranked]
         return json.dumps({"results": items, "count": len(items)})
 
@@ -1267,6 +1415,8 @@ class Mem0MemoryProvider(MemoryProvider):
             "user_id": self._user_id,
             "agent_id": self._agent_id,
             "agent_context": self._agent_context,
+            "agent_scope": self._agent_scope,
+            "agent_boost": self._agent_boost,
             "workspace": self._workspace,
             "hybrid_search": bool(self._hybrid_search),
             "backend_ok": backend_ok,
@@ -1274,6 +1424,7 @@ class Mem0MemoryProvider(MemoryProvider):
             "total_memories": total_memories,
             "breaker": breaker,
             "sync_enabled": bool(self._sync_enabled),
+            "sync_skip_bot_turns": bool(self._sync_skip_bot_turns),
             "pre_compress_enabled": bool(self._pre_compress_enabled),
             "last_recall": {"count": last_recall_count, "timestamp": last_recall_ts},
             "last_sync": {"status": self._last_sync_status, "timestamp": self._last_sync_ts},

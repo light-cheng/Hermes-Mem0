@@ -134,6 +134,8 @@ def test_read_config_fields_empty_home_and_placeholders(provider_mod, tmp_path):
     assert placeholders["sync_max_chars"] == "3000"
     assert placeholders["prefetch_min_score"] == "0.35"
     assert placeholders["workspace_boost"] == "1.1"
+    assert placeholders["agent_scope"] == "boost"
+    assert placeholders["agent_boost"] == "1.1"
 
 
 def test_read_config_fields_layering_and_falsy_values(provider_mod, tmp_path):
@@ -223,6 +225,7 @@ def test_write_config_fields_roundtrip_types_and_permissions(provider_mod, tmp_p
             "sync_max_chars": 2500,
             "sync_allowed_contexts": ["primary", "Subagent"],
             "sync_filter_enabled": False,
+            "sync_skip_bot_turns": False,
             "sync_dedup_threshold": 0.8,
             "pre_compress_max_messages": 25,
             "pre_compress_max_chars": 8000,
@@ -234,6 +237,8 @@ def test_write_config_fields_roundtrip_types_and_permissions(provider_mod, tmp_p
             "prefetch_skip_tokens": 1000,
             "add_dedup_threshold": 0.9,
             "workspace_boost": 1.25,
+            "agent_scope": "strict",
+            "agent_boost": 1.3,
             "hybrid_search": True,
             "rerank": False,
             "oss": {
@@ -254,6 +259,9 @@ def test_write_config_fields_roundtrip_types_and_permissions(provider_mod, tmp_p
     assert saved["sync_allowed_contexts"] == ["primary", "subagent"]
     assert saved["prefetch_top_k"] == 12
     assert saved["workspace_boost"] == 1.25
+    assert saved["agent_scope"] == "strict"
+    assert saved["agent_boost"] == 1.3
+    assert saved["sync_skip_bot_turns"] is False
     assert saved["oss"]["llm"]["config"]["api_key"] == "sk-oss-key-1234"
 
     # Re-reading returns all values with OSS secret redacted.
@@ -343,6 +351,13 @@ def test_write_config_fields_explicit_none_oss_does_not_inherit_legacy(provider_
         {"prefetch_top_k": False},
         {"workspace_boost": 0.9},
         {"workspace_boost": float("inf")},
+        {"agent_scope": "invalid"},
+        {"agent_scope": 123},
+        {"agent_boost": 0.9},
+        {"agent_boost": float("nan")},
+        {"agent_boost": True},
+        {"sync_skip_bot_turns": "maybe"},
+        {"sync_skip_bot_turns": 1},
         {"sync_dedup_threshold": -0.01},
         {"sync_dedup_threshold": 1.01},
         {"add_dedup_threshold": 2.0},

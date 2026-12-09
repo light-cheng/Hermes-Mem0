@@ -40,6 +40,12 @@
 - **轻度工作区作用域加权（`agent_workspace`）**：写入时自动附加规范化的 `metadata.workspace`（Git 仓库根名或目录名）；召回保持全局个人记忆可见，仅在原始分数通过阈值后对匹配当前工作区的条目施加轻度加权（`workspace_boost: 1.1`）。
 - **零依赖 Dense + BM25 混合检索（`hybrid_search: true`）**：在 OSS 模式下将向量检索与 Okapi BM25+ 词法评分融合（支持命令行参数、错误码、项目代号及中文单字/双字切分），无需重建 Qdrant 索引即可立即提升精确关键词召回。
 
+### 多 Agent 与群聊支持（v0.1.3）
+- **自动 `agent_id` 解析与网关缓存签名（`identity_signature()`）**：按 `显式非默认配置 > agent_identity > Profile 目录名 > "hermes"` 优先级自动解析 `agent_id`，写入时同步附加 `metadata.agent_id`；并提供轻量只读的 `identity_signature()`，在 `mode`、`user_id`、`agent_id` 或 `agent_scope` 变更时自动失效多路复用网关中的缓存实例。
+- **按 Agent 粒度的召回作用域（`agent_scope` 与 `agent_boost`）**：支持 `"boost"`（默认：召回该用户全部记忆，并在原始分数通过阈值后对当前 Agent 的记忆叠加 `agent_boost: 1.1`，与 `workspace_boost` 平滑组合）、`"global"`（所有 Agent 平等召回）与 `"strict"`（严格只召回当前 `agent_id` 的记忆）。
+- **群聊 Bot 消息自动跳过（`sync_skip_bot_turns`）**：结合 Hermes `sync_turn(..., turn_author=...)` 与 `on_turn_start(..., author_is_bot=...)`，默认在多 Bot 群聊中跳过其他机器人发言的记忆提取（`sync_skip_bot_turns: true`）。
+- **新建 Profile 自动引导配置（`on_profile_created`）**：创建新 Hermes Profile 时自动继承默认 Profile 的 Mem0 配置写入新 Profile 的 `hermes-mem0.json`（`0600` 权限），自动将 `agent_id` 设为 Profile 名称，且绝不覆盖已有配置。
+
 ---
 
 ## 安装与配置
@@ -68,6 +74,7 @@ OSS 模式示例（Qdrant）：
   "sync_max_chars": 3000,
   "sync_allowed_contexts": ["primary"],
   "sync_filter_enabled": true,
+  "sync_skip_bot_turns": true,
   "sync_dedup_threshold": 0.85,
   "prefetch_top_k": 10,
   "prefetch_min_score": 0.35,
@@ -79,6 +86,8 @@ OSS 模式示例（Qdrant）：
   "pre_compress_max_chars": 12000,
   "add_dedup_threshold": 0.92,
   "workspace_boost": 1.1,
+  "agent_scope": "boost",
+  "agent_boost": 1.1,
   "hybrid_search": true,
   "oss": {
     "llm": {
