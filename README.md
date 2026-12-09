@@ -162,6 +162,22 @@ PYTHONPATH=~/.hermes/hermes-agent \
 
 ---
 
+## Privacy & Disclosure
+
+- **Origin & Lineage**: **Derived from `mem0`** — evolved from upstream [`mem0ai/mem0`](https://github.com/mem0ai/mem0) (`integrations/hermes-plugin-mem0` v1.3.0) and packaged as an independent plugin (`hermes-mem0`) with substantial architectural and capability extensions:
+  - Layered configuration (`env < mem0.json < hermes-mem0.json`) and declarative Hermes Desktop/Dashboard `config_schema.py` (`0600` atomic writes, secret redaction).
+  - Embedder-aware `sync_turn` truncation, `agent_context` and group-chat bot-turn isolation, bilingual noise filtering, and same-turn explicit dedup.
+  - Score-thresholded and token-budgeted `prefetch`, Hermes v2 `on_pre_compress` checkpointing, and zero-dependency Dense + BM25+ hybrid search in OSS mode.
+  - Multi-agent identity & scoping (`agent_id` resolution, `identity_signature()`, `agent_scope` / `agent_boost`, `workspace_boost`, `on_profile_created`), read-only diagnostics (`mem0_status`, `mem0_list`), pre-write similarity checks (`mem0_add`), and offline maintenance (`_maintain.py`).
+- **Network & Data Flow**: Conversation turns (via `sync_turn` or `on_pre_compress`), explicit memory operations, and recall queries are transmitted to the Mem0 backend configured by the user:
+  - **Platform mode**: sends data to Mem0 Cloud (`api.mem0.ai`).
+  - **Self-Hosted / OSS mode**: sends data only to the user-configured LLM, Embedder, and Vector Store endpoints.
+  - Credentials are managed through Hermes `secret_scope` / `$HERMES_HOME/.env` (with `0600` permissions on `$HERMES_HOME/hermes-mem0.json` for OSS config), are redacted in status/config views, and are never written to logs.
+- **Upstream Telemetry**: The underlying `mem0ai` Python library enables anonymous PostHog usage telemetry by default. Set `MEM0_TELEMETRY=false` in your environment (or `$HERMES_HOME/.env`) to disable it.
+- **Local Setup & Containers**: Running interactive setup (`hermes memory setup`) in local mode may start local Docker (`pgvector`) and Ollama containers/services if selected.
+
+---
+
 ## Development & Testing
 
 ```bash
