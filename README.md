@@ -25,6 +25,7 @@ An enhanced [Mem0](https://mem0.ai) long-term memory provider plugin for **Herme
   - Synchronous fail-closed when `require_checkpoint=True`; non-blocking background thread when `require_checkpoint=False`.
 
 ### Observability & Long-term Governance (P1)
+- **Hermes Desktop / Dashboard Config UI (`config_schema.py`)**: Declares a pure-data `ProviderConfigSchema` (`STORAGE_PROVIDER`) so all connection, sync, pre-compress, prefetch, and hybrid-search settings can be configured directly from Hermes Dashboard/Desktop with validation, secret redaction, and `0600` atomic writes.
 - **Deterministic Recall Indicator (`recall_status()`)**: Reports `RecallStatus(provider_label="Mem0", count=n)` for the current turn only (never stale across turns).
 - **Circuit-Breaker Degradation Notices (`notice_callback`)**: Supports Hermes 1.0.0 `notice_callback` to emit a sticky `AgentNotice` warning once when the Mem0 circuit breaker opens (and resets on backend recovery), while safely no-oping on older Hermes versions.
 - **Read-only Diagnostic Tools**:
@@ -50,7 +51,9 @@ git clone https://github.com/light-cheng/Hermes-Mem0.git ~/.hermes/plugins/herme
 hermes plugins enable hermes-mem0
 ```
 
-### 2. Configure `$HERMES_HOME/hermes-mem0.json`
+## Configuration
+
+You can configure `hermes-mem0` either from the **Hermes Desktop / Dashboard UI** (via `config_schema.py`, which validates inputs, stores `MEM0_API_KEY` in `.env`, redacts nested OSS secrets, and writes `$HERMES_HOME/hermes-mem0.json` with `0600` permissions) or by editing `$HERMES_HOME/hermes-mem0.json` directly.
 
 Configuration layers as: **environment variables < `$HERMES_HOME/mem0.json` < `$HERMES_HOME/hermes-mem0.json`**.
 

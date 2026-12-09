@@ -13,3 +13,4 @@ build/
 *.sqlite
 *.db
 .scratch/
+progress.md
