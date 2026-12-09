@@ -1,5 +1,5 @@
 name: hermes-mem0
-version: 0.1.0
+version: 0.1.1
 description: "Enhanced Mem0 memory provider plugin for Hermes Agent — improved sync filtering, score-thresholded and token-budgeted prefetch, pre-compression checkpoints, observability, and memory maintenance."
 pip_dependencies:
   - mem0ai>=2.0.10,<3

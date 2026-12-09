@@ -5,19 +5,21 @@ Three-stage pipeline:
 2. Cosine-similarity vector clustering + LLM merge/delete suggestions (OSS Qdrant).
 3. Dry-run Markdown preview and safe execution with pre-mutation rollback snapshot.
 
-Can be invoked programmatically via ``run_maintain(...)`` or as a CLI via
-``python -m hermes_mem0._maintain`` or ``python _maintain.py``.
+Can be invoked programmatically via ``run_maintain(...)`` or as a standalone CLI via
+``python /path/to/_maintain.py --dry-run``.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
 import math
 import os
 import re
 import sys
+import types
 import unicodedata
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
@@ -779,16 +781,52 @@ def _build_default_llm_fn(config: dict[str, Any]) -> Callable[[str], str] | None
     return _call
 
 
-def _import_backend_module():
+_STANDALONE_PKG = "_hermes_mem0_standalone"
+
+
+def _load_backend_module():
+    """Load sibling ``_backend.py`` in both package and standalone-script modes.
+
+    When executed directly as ``python /path/to/_maintain.py``, ``__package__``
+    is empty and adding ``~/.hermes/plugins`` to ``sys.path`` would shadow the
+    installed ``mem0ai`` package (whose top-level module is ``mem0``). Instead,
+    register a private synthetic package pointing at this plugin directory so
+    relative imports inside ``_backend.py`` resolve without polluting ``sys.path``.
+    """
     if __package__:
         from . import _backend
         return _backend
-    import _backend  # type: ignore[import-not-found]
-    return _backend
+
+    backend_mod_name = f"{_STANDALONE_PKG}._backend"
+    existing = sys.modules.get(backend_mod_name)
+    if existing is not None:
+        return existing
+
+    pkg_dir = Path(__file__).resolve().parent
+    pkg = sys.modules.get(_STANDALONE_PKG)
+    if pkg is None:
+        pkg = types.ModuleType(_STANDALONE_PKG)
+        pkg.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+        pkg.__package__ = _STANDALONE_PKG
+        sys.modules[_STANDALONE_PKG] = pkg
+
+    backend_path = pkg_dir / "_backend.py"
+    spec = importlib.util.spec_from_file_location(backend_mod_name, backend_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load backend module from {backend_path}")
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = _STANDALONE_PKG
+    sys.modules[backend_mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(backend_mod_name, None)
+        raise
+    return module
 
 
 def _create_default_backend(config: dict[str, Any]):
-    backend_mod = _import_backend_module()
+    backend_mod = _load_backend_module()
     mode = config.get("mode", "platform")
     if mode == "oss":
         return backend_mod.OSSBackend(config.get("oss", {}))
