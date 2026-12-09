@@ -25,6 +25,7 @@
   - `require_checkpoint=True` 时同步 fail-closed；常规压缩（`False`）走后台线程非阻塞执行。
 
 ### P1：可观测性与长期治理
+- **Hermes Desktop / Dashboard 声明式配置面板（`config_schema.py`）**：提供纯数据 `ProviderConfigSchema`（`STORAGE_PROVIDER`），可直接在 Hermes Desktop / Dashboard 图形界面中配置连接、同步、压缩前 Checkpoint、召回阈值与混合检索参数，内置参数校验、密钥脱敏与 `0600` 原子写入。
 - **确定性命中指示（`recall_status()`）**：每轮准确上报 `RecallStatus(provider_label="Mem0", count=n)`，未命中立即清零，绝不残留上一轮计数。
 - **断路器降级通知（`notice_callback`）**：支持 Hermes 1.0.0 `notice_callback`，断路器触发时发送一次持久 `AgentNotice` 告警（后端恢复后重置），旧版 Hermes 自动静默降级。
 - **只读诊断工具**：
@@ -50,7 +51,9 @@ git clone https://github.com/light-cheng/Hermes-Mem0.git ~/.hermes/plugins/herme
 hermes plugins enable hermes-mem0
 ```
 
-### 2. 配置 `$HERMES_HOME/hermes-mem0.json`
+### 2. 配置插件（Dashboard 图形界面或 JSON 文件）
+
+可通过 **Hermes Desktop / Dashboard 图形界面**直接配置（基于 `config_schema.py`，自动校验参数、将 `MEM0_API_KEY` 写入 `.env`、脱敏展示嵌套 OSS 密钥并以 `0600` 权限原子写入 `$HERMES_HOME/hermes-mem0.json`），也可手动编辑 `$HERMES_HOME/hermes-mem0.json`。
 
 配置优先级：**环境变量 < `$HERMES_HOME/mem0.json` < `$HERMES_HOME/hermes-mem0.json`**。
 

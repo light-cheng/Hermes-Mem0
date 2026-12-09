@@ -102,6 +102,168 @@ _DEFAULT_PRE_COMPRESS_MAX_CHARS = 12000
 _DEFAULT_ADD_DEDUP_THRESHOLD = 0.92
 _DEFAULT_WORKSPACE_BOOST = 1.1
 
+_OSS_SECRET_KEYS = frozenset({"api_key", "password", "secret", "token"})
+_OSS_REDACTED_SENTINEL = "__REDACTED__"
+_VALID_MODES = frozenset({"platform", "oss"})
+_TEXT_CONFIG_KEYS = frozenset({"user_id", "agent_id", "host"})
+_BOOL_CONFIG_KEYS = frozenset({
+    "rerank",
+    "sync_enabled",
+    "pre_compress_enabled",
+    "sync_filter_enabled",
+    "hybrid_search",
+})
+_INT_CONFIG_BOUNDS: dict[str, tuple[int | None, int | None]] = {
+    "sync_max_chars": (None, None),
+    "pre_compress_max_messages": (1, None),
+    "pre_compress_max_chars": (1, None),
+    "prefetch_top_k": (1, 50),
+    "prefetch_max_chars": (None, None),
+    "prefetch_max_tokens": (None, None),
+    "prefetch_low_context_tokens": (0, None),
+    "prefetch_skip_tokens": (0, None),
+}
+_FLOAT_CONFIG_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "sync_dedup_threshold": (0.0, 1.0),
+    "prefetch_min_score": (0.0, 1.0),
+    "add_dedup_threshold": (0.0, 1.0),
+    "workspace_boost": (1.0, None),
+}
+_DECLARED_CONFIG_KEYS = (
+    frozenset({"mode", "api_key", "oss", "sync_allowed_contexts"})
+    | _TEXT_CONFIG_KEYS
+    | _BOOL_CONFIG_KEYS
+    | frozenset(_INT_CONFIG_BOUNDS)
+    | frozenset(_FLOAT_CONFIG_BOUNDS)
+)
+
+
+def _safe_get_secret(name: str, default: str = "") -> str:
+    """Read an env/profile secret safely; returns ``default`` if unscoped."""
+    try:
+        val = get_secret(name, default)
+    except Exception:
+        return default
+    return default if val is None else str(val)
+
+
+def _redact_oss_secrets(obj: Any) -> Any:
+    """Recursively mask secret fields in an OSS config block for UI display."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in _OSS_SECRET_KEYS and isinstance(v, str) and v:
+                out[k] = _OSS_REDACTED_SENTINEL
+            else:
+                out[k] = _redact_oss_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_oss_secrets(item) for item in obj]
+    return obj
+
+
+def _restore_redacted_oss_secrets(new_obj: Any, existing_obj: Any) -> Any:
+    """Restore unchanged ``__REDACTED__`` placeholders from the existing OSS config."""
+    if isinstance(new_obj, dict):
+        existing_dict = existing_obj if isinstance(existing_obj, dict) else {}
+        out: dict[str, Any] = {}
+        for k, v in new_obj.items():
+            if (
+                isinstance(k, str)
+                and k.lower() in _OSS_SECRET_KEYS
+                and v == _OSS_REDACTED_SENTINEL
+                and k in existing_dict
+            ):
+                out[k] = existing_dict[k]
+            else:
+                out[k] = _restore_redacted_oss_secrets(v, existing_dict.get(k))
+        return out
+    if isinstance(new_obj, list):
+        existing_list = existing_obj if isinstance(existing_obj, list) else []
+        return [
+            _restore_redacted_oss_secrets(item, existing_list[i] if i < len(existing_list) else None)
+            for i, item in enumerate(new_obj)
+        ]
+    return new_obj
+
+
+def _read_json_dict_strict(path: Path) -> dict[str, Any]:
+    """Read a JSON object from ``path``; missing -> ``{}``, invalid JSON/non-dict -> ``ValueError``."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {path.name}")
+    return data
+
+
+def _validate_bool_field(key: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    raise ValueError(f"Invalid boolean value for '{key}': {raw!r}")
+
+
+def _validate_int_field(key: str, raw: Any, min_val: int | None, max_val: int | None) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid integer value for '{key}': {raw!r}")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"'{key}' must be an integer, got {raw!r}")
+        val = int(raw)
+    elif isinstance(raw, str):
+        try:
+            num = float(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer value for '{key}': {raw!r}") from exc
+        if not math.isfinite(num) or not num.is_integer():
+            raise ValueError(f"'{key}' must be an integer, got {raw!r}")
+        val = int(num)
+    else:
+        raise ValueError(f"Invalid integer value for '{key}': {raw!r}")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"'{key}' must be at least {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"'{key}' must be at most {max_val}, got {val}")
+    return val
+
+
+def _validate_float_field(key: str, raw: Any, min_val: float | None, max_val: float | None) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid number for '{key}': {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid number for '{key}': {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"'{key}' must be a finite number, got {raw!r}")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"'{key}' must be at least {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"'{key}' must be at most {max_val}, got {val}")
+    return val
+
+
+def _validate_oss_field(raw: Any, existing_oss: Any) -> dict[str, Any]:
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(parsed, dict):
+        raise ValueError("'oss' must be a JSON object")
+    return _restore_redacted_oss_secrets(parsed, existing_oss)
+
+
+def _validate_allowed_contexts_field(raw: Any) -> list[str]:
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(parsed, list) or not all(isinstance(item, str) and item.strip() for item in parsed):
+        raise ValueError("'sync_allowed_contexts' must be a JSON array of non-empty strings")
+    return [item.strip().lower() for item in parsed]
+
 
 # Sentence ends recognized when trimming a synced message. Deliberately unordered:
 # the LAST boundary of ANY kind wins, so one CJK stop early in a mixed-script turn
@@ -369,6 +531,125 @@ class Mem0MemoryProvider(MemoryProvider):
         """Merge-write config to $HERMES_HOME/hermes-mem0.json."""
         config_path = Path(hermes_home) / "hermes-mem0.json"
         atomic_json_write(config_path, {**read_json_or_empty(config_path), **values}, mode=0o600)
+
+    def read_config_fields(self, hermes_home: str) -> dict[str, Any]:
+        """Return declared config values (layered mem0.json < hermes-mem0.json) and placeholders."""
+        home = Path(hermes_home)
+        legacy = read_json_or_empty(home / "mem0.json")
+        primary = read_json_or_empty(home / "hermes-mem0.json")
+        merged: dict[str, Any] = {
+            **{k: v for k, v in legacy.items() if v is not None and v != ""},
+            **{k: v for k, v in primary.items() if v is not None and v != ""},
+        }
+
+        values: dict[str, Any] = {}
+        env_fallbacks = {
+            "mode": "MEM0_MODE",
+            "host": "MEM0_HOST",
+            "agent_id": "MEM0_AGENT_ID",
+            "user_id": "MEM0_USER_ID",
+        }
+        for key in _DECLARED_CONFIG_KEYS:
+            if key == "api_key":
+                continue
+            if key in merged:
+                val = merged[key]
+                if key == "oss":
+                    if isinstance(val, dict) and val:
+                        values["oss"] = _redact_oss_secrets(val)
+                else:
+                    values[key] = val
+            elif key in env_fallbacks:
+                env_val = _safe_get_secret(env_fallbacks[key], "")
+                if env_val:
+                    values[key] = env_val
+
+        # Never return raw api_key; a boolean presence marker marks is_set=True in the UI.
+        if bool(merged.get("api_key")) or bool(_safe_get_secret("MEM0_API_KEY", "")):
+            values["api_key"] = True
+
+        placeholders: dict[str, str] = {
+            "user_id": _DEFAULT_USER_ID,
+            "agent_id": "hermes",
+            "sync_max_chars": str(infer_default_sync_max_chars(merged)),
+            "sync_allowed_contexts": json.dumps(sorted(_DEFAULT_SYNC_ALLOWED_CONTEXTS)),
+            "sync_dedup_threshold": str(_DEFAULT_SYNC_DEDUP_THRESHOLD),
+            "pre_compress_max_messages": str(_DEFAULT_PRE_COMPRESS_MAX_MESSAGES),
+            "pre_compress_max_chars": str(_DEFAULT_PRE_COMPRESS_MAX_CHARS),
+            "prefetch_top_k": str(_DEFAULT_PREFETCH_TOP_K),
+            "prefetch_max_chars": str(_PREFETCH_MAX_CHARS),
+            "prefetch_min_score": str(_DEFAULT_PREFETCH_MIN_SCORE),
+            "prefetch_max_tokens": str(_DEFAULT_PREFETCH_MAX_TOKENS),
+            "prefetch_low_context_tokens": str(_DEFAULT_PREFETCH_LOW_CONTEXT_TOKENS),
+            "prefetch_skip_tokens": str(_DEFAULT_PREFETCH_SKIP_TOKENS),
+            "add_dedup_threshold": str(_DEFAULT_ADD_DEDUP_THRESHOLD),
+            "workspace_boost": str(_DEFAULT_WORKSPACE_BOOST),
+        }
+        return {"values": values, "placeholders": placeholders}
+
+    def write_config_fields(self, values: dict[str, Any], hermes_home: str) -> None:
+        """Validate and merge-write declared config fields into $HERMES_HOME/hermes-mem0.json."""
+        if not isinstance(values, dict):
+            raise ValueError("Config values must be a mapping")
+        home = Path(hermes_home)
+        config_path = home / "hermes-mem0.json"
+        legacy_path = home / "mem0.json"
+        existing_exists = config_path.exists()
+        existing = _read_json_dict_strict(config_path)
+        legacy = read_json_or_empty(legacy_path)
+        base_oss = existing.get("oss") if isinstance(existing.get("oss"), dict) else legacy.get("oss")
+
+        updates: dict[str, Any] = {}
+        removals: set[str] = set()
+        for key, raw in values.items():
+            if key not in _DECLARED_CONFIG_KEYS:
+                raise ValueError(f"Unknown config field: {key!r}")
+            if key == "api_key":
+                if raw is not None and not isinstance(raw, str):
+                    raise ValueError("Invalid value for 'api_key': must be a string")
+                # Core persists api_key to .env under MEM0_API_KEY; never write plaintext to JSON.
+                removals.add("api_key")
+                continue
+            if raw is None:
+                removals.add(key)
+                continue
+            if key == "mode":
+                if not isinstance(raw, str) or raw.strip() not in _VALID_MODES:
+                    raise ValueError(f"Invalid value for 'mode': must be one of {sorted(_VALID_MODES)}")
+                updates[key] = raw.strip()
+            elif key in _TEXT_CONFIG_KEYS:
+                if not isinstance(raw, str):
+                    raise ValueError(f"Invalid text value for '{key}'")
+                stripped = raw.strip()
+                if not stripped:
+                    removals.add(key)
+                else:
+                    updates[key] = stripped
+            elif key in _BOOL_CONFIG_KEYS:
+                updates[key] = _validate_bool_field(key, raw)
+            elif key in _INT_CONFIG_BOUNDS:
+                min_v, max_v = _INT_CONFIG_BOUNDS[key]
+                updates[key] = _validate_int_field(key, raw, min_v, max_v)
+            elif key in _FLOAT_CONFIG_BOUNDS:
+                min_v, max_v = _FLOAT_CONFIG_BOUNDS[key]
+                updates[key] = _validate_float_field(key, raw, min_v, max_v)
+            elif key == "oss":
+                updates[key] = _validate_oss_field(raw, base_oss)
+            elif key == "sync_allowed_contexts":
+                updates[key] = _validate_allowed_contexts_field(raw)
+
+        # Preserve legacy oss config when bootstrapping hermes-mem0.json on a partial save.
+        if not existing_exists and "oss" not in values and "oss" not in existing:
+            legacy_oss = legacy.get("oss")
+            if isinstance(legacy_oss, dict) and legacy_oss:
+                existing["oss"] = legacy_oss
+
+        for key in removals:
+            existing.pop(key, None)
+        existing.update(updates)
+
+        home.mkdir(parents=True, exist_ok=True)
+        atomic_json_write(config_path, existing, mode=0o600)
 
     def get_config_schema(self):
         cfg = _load_config()
