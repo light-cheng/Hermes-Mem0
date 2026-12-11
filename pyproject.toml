@@ -1,6 +1,6 @@
 [project]
 name = "hermes-plugin-hermes-mem0"
-version = "0.1.3"
+version = "0.1.4"
 description = "Enhanced Hermes Agent memory provider plugin: hermes-mem0"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0 AND MIT" }
