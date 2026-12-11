@@ -118,7 +118,15 @@ OSS 模式示例（Qdrant）：
 }
 ```
 
-### 3. 在 `~/.hermes/config.yaml` 中激活
+### 3. 激活 `hermes-mem0`
+
+推荐使用 Hermes CLI：
+
+```bash
+hermes config set memory.provider hermes-mem0
+```
+
+或手动在 `~/.hermes/config.yaml` 中配置：
 
 ```yaml
 memory:

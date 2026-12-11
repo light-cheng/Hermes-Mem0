@@ -65,40 +65,36 @@ def _input(label: str, default: str) -> str:
     return input(f"  {label} [{default}]: ").strip() or default
 
 
-def _masked(secret: str) -> str:
-    return f"...{secret[-4:]}" if len(secret) > 4 else "set"
-
-
 def _http_get(url: str, path: str, timeout: int):
     return urllib.request.urlopen(urllib.request.Request(f"{url.rstrip('/')}{path}", method="GET"), timeout=timeout)
 
 
-def _prompt_api_key(label: str, env_var: str, hermes_home: str) -> str:
-    """Prompt for API key, showing masked existing value if found."""
-    existing = os.environ.get(env_var, "")
-    if not existing:
-        from agent.secret_scope import load_env_file
+def _has_configured_secret(env_var: str) -> bool:
+    """Check whether ``env_var`` is already available via environment or Hermes secret scope (never reads .env directly)."""
+    if os.environ.get(env_var, "").strip():
+        return True
+    with suppress(Exception):
+        from agent.secret_scope import get_secret
+        return bool(get_secret(env_var, "").strip())
+    return False
 
-        existing = load_env_file(Path(hermes_home) / ".env").get(env_var, "")
-    hint = f" (current: {_masked(existing)}, blank to keep)" if existing else ""
-    return getpass.getpass(f"  {label} API key{hint}: ").strip()
 
-
-def _api_key_writes(flags: dict, label: str, *, url: str | None = None, fresh_label: str | None = None) -> dict[str, str]:
-    """MEM0_API_KEY for .env: from --api-key, else prompt (masking any key already in the environment)."""
+def _collect_required_env_vars(flags: dict, env_var: str = "MEM0_API_KEY", *, url: str | None = None) -> list[str]:
+    """Return env var names the user should configure via Hermes instead of writing .env directly."""
     if flags.get("api_key"):
-        return {"MEM0_API_KEY": flags["api_key"]}
-    existing = os.environ.get("MEM0_API_KEY", "")
-    if url and not existing:
-        print(f"  Get yours at {url}")
-    val = _prompt(f"{label} (current: {_masked(existing)}, blank to keep)" if existing else fresh_label or label, secret=True)
-    return {"MEM0_API_KEY": val} if val else {}
+        return [env_var]
+    if _has_configured_secret(env_var):
+        return []
+    if url:
+        print(f"  Get your API key at {url}")
+    return [env_var]
 
 
-def _print_dry_run(summary: str, env_writes: dict, check=None) -> None:
-    print(f"\n  [dry-run] Would save config: {summary}")
-    if env_writes:
-        print("  [dry-run] Would write API key to .env")
+def _print_dry_run(summary: str, env_vars: list[str] | dict[str, str], check=None) -> None:
+    names = list(env_vars.keys()) if isinstance(env_vars, dict) else list(env_vars)
+    print(f"\n  [dry-run] Would save plugin config: {summary}")
+    if names:
+        print(f"  [dry-run] Credentials to configure via Hermes (not written to .env): {', '.join(names)}")
     if check:
         check()
     print("  [dry-run] No files written.\n")
@@ -138,7 +134,7 @@ def _model_block(flags: dict, registry: dict, prefix: str) -> tuple[str, dict, d
 
 
 def build_oss_config(flags: dict[str, str]) -> tuple[dict, dict[str, str]]:
-    """Build (oss_config for mem0.json, env_writes of secrets for .env) from parsed flags."""
+    """Build (oss_config for hermes-mem0.json, required_env_vars) from parsed flags."""
     llm_id, llm_def, llm_config = _model_block(flags, LLM_PROVIDERS, "oss_llm")
     if llm_id == "openai" and llm_config["model"] == "gpt-5-mini":
         llm_config["is_reasoning_model"] = True
@@ -167,49 +163,65 @@ def build_oss_config(flags: dict[str, str]) -> tuple[dict, dict[str, str]]:
     return oss_config, env_writes
 
 
-def _write_env(env_path: Path, env_writes: dict[str, str]) -> None:
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    # utf-8-sig like the canonical .env readers: a BOM'd first line would miss the key match and get duplicated.
-    existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
-    keys = [line.split("=", 1)[0].strip() if "=" in line and not line.startswith("#") else None for line in existing_lines]
-    new_lines = [f"{k}={env_writes[k]}" if k in env_writes else line for k, line in zip(keys, existing_lines)]
-    new_lines += [f"{k}={v}" for k, v in env_writes.items() if k not in keys]
-    from utils import atomic_write_text
+def _next_step_lines(env_vars: list[str] | dict[str, str] | None = None) -> list[str]:
+    """Guidance lines for activating the provider and configuring credentials via Hermes."""
+    names = list(env_vars.keys()) if isinstance(env_vars, dict) else list(env_vars or ())
+    lines = [
+        "",
+        "  Next steps (this plugin does not modify config.yaml or .env directly):",
+        "    1. Activate the provider:",
+        "         hermes config set memory.provider hermes-mem0",
+    ]
+    step = 2
+    if names:
+        vars_str = ", ".join(names)
+        lines += [
+            f"    {step}. Configure credentials ({vars_str}) via Hermes:",
+            "         - Run `hermes memory setup` or use the Hermes Desktop / Dashboard UI (config_schema.py)",
+            "         - Or set them in your environment / $HERMES_HOME/.env",
+        ]
+        step += 1
+    lines += [
+        f"    {step}. Start a new Hermes session to activate.",
+        "",
+    ]
+    return lines
 
-    atomic_write_text(env_path, "\n".join(new_lines) + "\n", mode=0o600)
 
-
-def _activate_provider(config: dict) -> None:
-    """Point config.yaml's memory.provider at hermes-mem0."""
-    from hermes_cli.config import save_config
-    config["memory"]["provider"] = "hermes-mem0"
-    save_config(config)
-
-
-def _persist_provider_config(hermes_home: str, config: dict, provider_config: dict, env_writes: dict[str, str], label: str, key_line: str, server: str | None = None) -> None:
-    """Shared platform/self-hosted tail: activate, write mem0.json (0600), then .env, then a saved summary."""
-    _activate_provider(config)
+def _persist_provider_config(
+    hermes_home: str,
+    config: dict,
+    provider_config: dict,
+    env_vars: list[str] | dict[str, str],
+    label: str,
+    server: str | None = None,
+) -> None:
+    """Shared platform/self-hosted tail: save hermes-mem0.json (0600) and print Hermes setup guidance."""
+    del config  # Never mutate or write Hermes config.yaml directly.
     from . import Mem0MemoryProvider
-    if "MEM0_API_KEY" in env_writes:
-        provider_config["api_key"] = ""  # Let the newly saved .env key replace legacy inline credentials.
+    if provider_config.get("api_key"):
+        provider_config["api_key"] = ""  # Do not persist legacy inline credentials in hermes-mem0.json.
     Mem0MemoryProvider().save_config(provider_config, hermes_home)
-    if env_writes:
-        _write_env(Path(hermes_home) / ".env", env_writes)
     if server:
         _check_selfhosted_server(server)
-    print("\n".join(["", f"  Memory provider: {label}", *([f"  Server: {server}"] if server else []), "  Activation saved to config.yaml", "  Provider config saved",
-                     *([f"  {key_line}"] if env_writes else []), "", "  Start a new session to activate.", ""]))
+    print("\n".join([
+        "",
+        f"  Memory provider: {label}",
+        *([f"  Server: {server}"] if server else []),
+        "  Plugin config saved to hermes-mem0.json",
+        *_next_step_lines(env_vars),
+    ]))
 
 
 def _setup_platform(hermes_home: str, config: dict, flags: dict[str, str]) -> None:
-    """Platform mode setup — prompts for API key (secret -> .env), user/agent ids and rerank (-> hermes-mem0.json)."""
+    """Platform mode setup — writes user/agent ids and rerank to hermes-mem0.json and prints Hermes setup guidance."""
     from utils import read_json_or_empty
     provider_config = {
         **read_json_or_empty(Path(hermes_home) / "mem0.json"),
         **read_json_or_empty(Path(hermes_home) / "hermes-mem0.json"),
     }
     print("\n  Configuring hermes-mem0:\n")
-    env_writes = _api_key_writes(flags, "Mem0 Platform API key", url="https://app.mem0.ai")
+    env_vars = _collect_required_env_vars(flags, "MEM0_API_KEY", url="https://app.mem0.ai")
     for key, desc, default in (("user_id", "User identifier", "hermes-user"), ("agent_id", "Agent identifier", "hermes")):
         if val := flags.get(key) or _prompt(desc, default=str(provider_config.get(key) or default)):
             provider_config[key] = val
@@ -217,7 +229,7 @@ def _setup_platform(hermes_home: str, config: dict, flags: dict[str, str]) -> No
     current = str(provider_config.get("rerank", "false") or "").lower()
     provider_config["rerank"] = choices[_curses_select("  Enable reranking for recall", [(c, "") for c in choices], default=choices.index(current) if current in choices else 0)]
     if flags.get("dry_run"):
-        _print_dry_run(str({k: provider_config.get(k) for k in ("user_id", "agent_id", "rerank")}), env_writes)
+        _print_dry_run(str({k: provider_config.get(k) for k in ("user_id", "agent_id", "rerank")}), env_vars)
         return
     # Routing checks ``host`` before platform, so clear a stale self-hosted host. "" rather than
     # pop(): save_config merges into the existing mem0.json, so a popped key would survive.
@@ -225,7 +237,7 @@ def _setup_platform(hermes_home: str, config: dict, flags: dict[str, str]) -> No
     # _load_config() also seeds ``host`` from MEM0_HOST (.env); the file clear can't help there, so warn.
     if os.environ.get("MEM0_HOST", "").strip():
         print(f"\n  ⚠ MEM0_HOST is set in your environment ({os.environ['MEM0_HOST']}). It overrides platform mode — remove it from ~/.hermes/.env (or unset it) or Hermes will keep routing to the self-hosted server.")
-    _persist_provider_config(hermes_home, config, provider_config, env_writes, "hermes-mem0", "API keys saved to .env")
+    _persist_provider_config(hermes_home, config, provider_config, env_vars, "hermes-mem0")
 
 
 def _check_selfhosted_server(host: str) -> None:
@@ -241,7 +253,7 @@ def _check_selfhosted_server(host: str) -> None:
 
 
 def _setup_selfhosted(hermes_home: str, config: dict, flags: dict[str, str]) -> None:
-    """Self-hosted mode — point at an existing Mem0 server: URL -> hermes-mem0.json, key -> .env (MEM0_API_KEY)."""
+    """Self-hosted mode — saves server URL and identity to hermes-mem0.json and prints Hermes setup guidance."""
     from utils import read_json_or_empty
     provider_config = {
         **read_json_or_empty(Path(hermes_home) / "mem0.json"),
@@ -253,41 +265,40 @@ def _setup_selfhosted(hermes_home: str, config: dict, flags: dict[str, str]) -> 
         print("  Error: a server URL is required for self-hosted mode.", file=sys.stderr)
         return
     host = host.rstrip("/")
-    env_writes = _api_key_writes(flags, "Server API key", fresh_label="Server API key (blank if AUTH_DISABLED)")
+    env_vars = _collect_required_env_vars(flags, "MEM0_API_KEY")
     user_id = flags.get("user_id") or _prompt("User identifier", default=provider_config.get("user_id") or "hermes-user")
     agent_id = _prompt("Agent identifier", default=provider_config.get("agent_id") or "hermes")
     if flags.get("dry_run"):
-        _print_dry_run(f"host={host}, user_id={user_id}, agent_id={agent_id}", env_writes, lambda: _check_selfhosted_server(host))
+        _print_dry_run(f"host={host}, user_id={user_id}, agent_id={agent_id}", env_vars, lambda: _check_selfhosted_server(host))
         return
     provider_config.update(mode="platform", host=host, user_id=user_id, agent_id=agent_id)  # routing: oss > host > platform
-    _persist_provider_config(hermes_home, config, provider_config, env_writes, "hermes-mem0 (self-hosted)", "API key saved to .env", server=host)
+    _persist_provider_config(hermes_home, config, provider_config, env_vars, "hermes-mem0 (self-hosted)", server=host)
 
 
-def _print_oss_summary(oss_config: dict, env_writes: dict, dry_run: bool = False) -> None:
+def _print_oss_summary(oss_config: dict, env_vars: list[str] | dict[str, str], dry_run: bool = False) -> None:
     llm, emb = oss_config["llm"], oss_config["embedder"]
+    names = list(env_vars.keys()) if isinstance(env_vars, dict) else list(env_vars)
     w = 0 if dry_run else 9  # final summary column-aligns the labels
-    lines = ["", "  [dry-run] OSS config would be:" if dry_run else "  ✓ Mem0 configured (OSS mode)",
+    lines = ["", "  [dry-run] OSS config would be:" if dry_run else "  ✓ Mem0 plugin config saved (OSS mode)",
              f"    {'LLM:':<{w}} {llm['provider']} ({llm['config'].get('model', '')})", f"    {'Embedder:':<{w}} {emb['provider']} ({emb['config'].get('model', '')})",
              f"    {'Vector:':<{w}} {oss_config['vector_store']['provider']}"]
     if dry_run:
-        lines += [f"    Env vars: {', '.join(env_writes.keys())}"] if env_writes else []
+        lines += [f"    Env vars (not written to .env): {', '.join(names)}"] if names else []
     else:
-        lines += [*(["    API keys saved to .env"] if env_writes else []), "    Config saved to hermes-mem0.json", "    Provider set in config.yaml", "", "  Start a new session to activate.", ""]
+        lines += ["    Plugin config saved to hermes-mem0.json", *_next_step_lines(names)]
     print("\n".join(lines))
 
 
-def _finish_oss(hermes_home: str, config: dict, oss_config: dict, env_writes: dict[str, str], user_id: str, agent_id: str, pgvector_config: dict | None = None) -> None:
-    """Shared OSS tail: write secrets + mem0.json, install deps, activate, check, summarize."""
+def _finish_oss(hermes_home: str, config: dict, oss_config: dict, env_writes: dict[str, str] | list[str], user_id: str, agent_id: str, pgvector_config: dict | None = None) -> None:
+    """Shared OSS tail: save hermes-mem0.json, install deps, check connectivity, and print Hermes setup guidance."""
+    del config  # Never mutate or write Hermes config.yaml directly.
     from . import Mem0MemoryProvider
-    if env_writes:
-        _write_env(Path(hermes_home) / ".env", env_writes)
     Mem0MemoryProvider().save_config(
         {"mode": "oss", "user_id": user_id, "agent_id": agent_id, "oss": oss_config}, hermes_home
     )
     _install_provider_deps(oss_config["llm"]["provider"], oss_config["embedder"]["provider"], oss_config["vector_store"]["provider"])
     if pgvector_config:
         _ensure_pgvector_extension(pgvector_config)
-    _activate_provider(config)
     _run_connectivity_checks(oss_config)
     _print_oss_summary(oss_config, env_writes)
 
@@ -426,19 +437,15 @@ def _wait_for_port(host: str, port: int, timeout: int = 15) -> None:
 _VECTOR_DESCRIPTIONS = {"qdrant": lambda cfg: cfg.get("path", "local storage"), "pgvector": lambda cfg: f"{cfg.get('host', 'localhost')}:{cfg.get('port', 5432)}"}
 
 
-def _configure_model_provider(kind: str, registry: dict, hermes_home: str, env_writes: dict[str, str], llm: tuple[str, dict] | None = None) -> tuple[str, dict, str, str | None]:
-    """Pick an LLM/embedder provider, collect its key, and (for Ollama) model + URL -> (id, definition, model, url).
-    For the embedder (``llm`` given), a provider shared with the LLM reuses the LLM key instead of prompting again."""
+def _configure_model_provider(kind: str, registry: dict, required_env_vars: list[str]) -> tuple[str, dict, str, str | None]:
+    """Pick an LLM/embedder provider, record any unconfigured env var for guidance, and (for Ollama) model + URL."""
     items = [(v["label"], f"{v.get('default_model', '')} ({v['default_url']})" if v.get("default_url") else v.get("default_model", "")) for v in registry.values()]
     pid = list(registry)[_curses_select(f"{kind} Provider", items, 0)]
     pdef = registry[pid]
     model, url = pdef["default_model"], pdef.get("default_url")
-    if pdef["needs_key"]:
-        if llm is None or pid != llm[0]:
-            if key := _prompt_api_key(pdef["label"] if llm is None else f"{pdef['label']} embedder", pdef["env_var"], hermes_home):
-                env_writes[pdef["env_var"]] = key
-        elif llm[1].get("env_var") in env_writes:
-            env_writes[pdef["env_var"]] = env_writes[llm[1]["env_var"]]
+    env_var = pdef.get("env_var")
+    if pdef["needs_key"] and env_var and env_var not in required_env_vars and not _has_configured_secret(env_var):
+        required_env_vars.append(env_var)
     if pid == "ollama":
         model = _input(f"{kind} model", pdef["default_model"])
         url = _input("Ollama URL", pdef["default_url"])
@@ -446,9 +453,9 @@ def _configure_model_provider(kind: str, registry: dict, hermes_home: str, env_w
 
 
 def _setup_oss_interactive(hermes_home: str, config: dict) -> None:
-    env_writes: dict[str, str] = {}
-    llm_id, llm_def, llm_model, llm_url = _configure_model_provider("LLM", LLM_PROVIDERS, hermes_home, env_writes)
-    embedder_id, _, embedder_model, embedder_url = _configure_model_provider("Embedder", EMBEDDER_PROVIDERS, hermes_home, env_writes, llm=(llm_id, llm_def))
+    required_env_vars: list[str] = []
+    llm_id, _, llm_model, llm_url = _configure_model_provider("LLM", LLM_PROVIDERS, required_env_vars)
+    embedder_id, _, embedder_model, embedder_url = _configure_model_provider("Embedder", EMBEDDER_PROVIDERS, required_env_vars)
     vector_items = [(v["label"], _VECTOR_DESCRIPTIONS.get(pid, lambda cfg: pid)(vector_default_config(pid))) for pid, v in VECTOR_PROVIDERS.items()]
     vector_id = list(VECTOR_PROVIDERS)[_curses_select("Vector Store", vector_items, 0)]
     # Auto-setup: ensure Ollama is running and models are pulled; ensure pgvector is reachable (offer Docker if not).
@@ -464,13 +471,12 @@ def _setup_oss_interactive(hermes_home: str, config: dict) -> None:
     agent_id = _input("Agent ID", "hermes")
     flags = {
         "oss_llm": llm_id, "oss_llm_model": llm_model, "oss_llm_url": llm_url or "",
-        "oss_llm_key": env_writes.get(llm_def["env_var"], "") if llm_def.get("env_var") else "",
         "oss_embedder": embedder_id, "oss_embedder_model": embedder_model, "oss_embedder_url": embedder_url or "",
         "oss_vector": vector_id, "user_id": user_id,
     }
     flags.update({f"oss_vector_{key}": str(val) for key, val in (pgvector_config or {}).items() if val})
     oss_config, _ = build_oss_config(flags)
-    _finish_oss(hermes_home, config, oss_config, env_writes, user_id, agent_id, pgvector_config)
+    _finish_oss(hermes_home, config, oss_config, required_env_vars, user_id, agent_id, pgvector_config)
 
 
 def _install_provider_deps(llm_id: str, embedder_id: str, vector_id: str) -> None:

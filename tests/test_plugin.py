@@ -76,26 +76,35 @@ def test_dimension_mismatch_preserves_pgvector_table(plugin, monkeypatch):
     connection.close.assert_called_once()
 
 
-def test_setup_keeps_credentials_private_and_preserves_existing_values(plugin, tmp_path):
+def test_setup_does_not_expose_direct_env_or_config_writers(plugin):
     setup = importlib.import_module(f"{plugin.__name__}._setup")
-    path = tmp_path / ".env"
-    path.write_text("EXISTING=value\nMEM0_API_KEY=old\n")
-    path.chmod(0o644)
-    setup._write_env(path, {"MEM0_API_KEY": "new"})
-    assert path.read_text() == "EXISTING=value\nMEM0_API_KEY=new\n"
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert not hasattr(setup, "_write_env")
+    assert not hasattr(setup, "_activate_provider")
 
 
-def test_oss_setup_keeps_database_password_private(plugin, tmp_path, monkeypatch):
+def test_oss_setup_keeps_database_password_private_and_never_writes_core_files(plugin, tmp_path, monkeypatch, capsys):
     setup = importlib.import_module(f"{plugin.__name__}._setup")
-    for name in ("_install_provider_deps", "_activate_provider", "_run_connectivity_checks"):
+    for name in ("_install_provider_deps", "_run_connectivity_checks"):
         monkeypatch.setattr(setup, name, Mock())
+    env_path = tmp_path / ".env"
+    cfg_path = tmp_path / "config.yaml"
+    env_path.write_text("EXISTING=value\n")
+    cfg_path.write_text("memory:\n  provider: builtin\n")
     config = {"llm": {"provider": "openai", "config": {}}, "embedder": {"provider": "openai", "config": {}},
               "vector_store": {"provider": "pgvector", "config": {"password": "test-password"}}}
-    setup._finish_oss(str(tmp_path), {}, config, {}, "existing-user", "hermes")
+    hermes_cfg = {"memory": {"provider": "builtin"}}
+    setup._finish_oss(str(tmp_path), hermes_cfg, config, {"OPENAI_API_KEY": "oss-secret"}, "existing-user", "hermes")
     path = tmp_path / "hermes-mem0.json"
     assert json.loads(path.read_text())["user_id"] == "existing-user"
     assert path.stat().st_mode & 0o777 == 0o600
+    assert env_path.read_text() == "EXISTING=value\n"
+    assert cfg_path.read_text() == "memory:\n  provider: builtin\n"
+    assert hermes_cfg == {"memory": {"provider": "builtin"}}
+    output = capsys.readouterr().out
+    assert "oss-secret" not in output
+    assert "hermes config set memory.provider hermes-mem0" in output
+    assert "OPENAI_API_KEY" in output
+    assert "hermes memory setup" in output
 
 
 def test_optional_server_key_and_prefetch_rerank(plugin, monkeypatch):
@@ -150,27 +159,41 @@ def test_selfhosted_http_auth_and_tool_routes(plugin):
 
 
 @pytest.mark.parametrize("mode", ["platform", "selfhosted"])
-def test_setup_rotates_legacy_file_key(plugin, monkeypatch, tmp_path, mode):
+def test_setup_clears_legacy_inline_key_and_guides_without_writing_core_files(plugin, monkeypatch, tmp_path, mode, capsys):
     setup = importlib.import_module(f"{plugin.__name__}._setup")
     (tmp_path / "mem0.json").write_text(json.dumps({"api_key": "old-key", "user_id": "existing-user"}))
-    monkeypatch.setattr(setup, "_activate_provider", Mock())
+    env_path = tmp_path / ".env"
+    cfg_path = tmp_path / "config.yaml"
+    env_path.write_text("EXISTING=value\n")
+    cfg_path.write_text("memory:\n  provider: builtin\n")
     monkeypatch.setattr(setup, "_check_selfhosted_server", Mock())
     monkeypatch.setattr(setup, "_prompt", lambda label, default=None, **kwargs: default or "")
     monkeypatch.setattr(setup, "_curses_select", lambda *args, **kwargs: 0)
-    setup._MODE_HANDLERS[mode](str(tmp_path), {}, {"api_key": "new-key", "host": "http://localhost:8888"})
+    hermes_cfg = {"memory": {"provider": "builtin"}}
+    setup._MODE_HANDLERS[mode](str(tmp_path), hermes_cfg, {"api_key": "new-key", "host": "http://localhost:8888"})
     monkeypatch.setattr(plugin, "get_secret", lambda key, default="": "new-key" if key == "MEM0_API_KEY" else default)
     assert plugin._load_config()["api_key"] == "new-key"
     assert "old-key" not in (tmp_path / "hermes-mem0.json").read_text()
-    assert "MEM0_API_KEY=new-key" in (tmp_path / ".env").read_text()
+    assert env_path.read_text() == "EXISTING=value\n"
+    assert cfg_path.read_text() == "memory:\n  provider: builtin\n"
+    assert hermes_cfg == {"memory": {"provider": "builtin"}}
+    output = capsys.readouterr().out
+    assert "new-key" not in output
+    assert "old-key" not in output
+    assert "hermes config set memory.provider hermes-mem0" in output
+    assert "MEM0_API_KEY" in output
+    assert "hermes memory setup" in output
+    assert "config_schema.py" in output
 
 
 def test_platform_setup_honors_user_id_flag(plugin, monkeypatch, tmp_path):
     setup = importlib.import_module(f"{plugin.__name__}._setup")
-    monkeypatch.setattr(setup, "_activate_provider", Mock())
     monkeypatch.setattr(setup, "_prompt", lambda label, default=None, **kwargs: default or "")
     monkeypatch.setattr(setup, "_curses_select", lambda *args, **kwargs: 0)
     setup._setup_platform(str(tmp_path), {}, {"api_key": "new-key", "user_id": "chosen-user"})
     assert plugin._load_config()["user_id"] == "chosen-user"
+    assert not (tmp_path / ".env").exists()
+    assert not (tmp_path / "config.yaml").exists()
 
 
 @pytest.mark.parametrize("scoped_key", ["profile-key", ""])
@@ -233,6 +256,7 @@ def test_platform_dry_run_does_not_print_stored_secrets(plugin, monkeypatch, tmp
     assert all(secret not in output for secret in ("old-secret", "db-secret", "new-secret"))
     assert json.loads(path.read_text()) == config
     assert not (tmp_path / ".env").exists()
+    assert not (tmp_path / "config.yaml").exists()
 
 
 def test_oss_setup_preserves_distinct_llm_and_embedder_keys(plugin):
