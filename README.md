@@ -118,7 +118,15 @@ Example `$HERMES_HOME/hermes-mem0.json` (OSS mode with Qdrant):
 }
 ```
 
-### 3. Activate in `~/.hermes/config.yaml`
+### 3. Activate `hermes-mem0`
+
+Use the Hermes CLI (recommended):
+
+```bash
+hermes config set memory.provider hermes-mem0
+```
+
+Or set it manually in `~/.hermes/config.yaml`:
 
 ```yaml
 memory:
